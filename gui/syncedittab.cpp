@@ -17,6 +17,9 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -47,6 +50,16 @@ struct SyncResult {
     QString message;
     qint64 elapsedMSecs = 0; // wall-clock processing time of the job
     QString verify; // the "verify: …" verdict line from the notes, if any
+};
+
+// One file's cut in a sync run.
+struct SyncJob {
+    QString input;
+    QString output;
+    quint64 startSamples = 0;
+    quint64 lengthSamples = 0;
+    bool isRf = false;
+    int row = -1;
 };
 
 QString normalizeInputPath(const QString& raw)
@@ -129,6 +142,45 @@ struct SyncProbeTask {
 };
 } // namespace
 
+// One sync run's whole state. It lives on the heap, owned by the tab
+// (m_run) for exactly as long as the run lasts, and the worker threads share
+// ownership of their own cancel flags.
+//
+// The first version kept all of this in locals of processQueue() and handed
+// references to them to a timer lambda — but processQueue() returns as soon
+// as the timer is started. Its std::async futures then blocked in their
+// destructors until every job had finished (the window froze for the whole
+// run, Stop included), and the timer afterwards ran against a dead stack
+// frame.
+struct SyncRun {
+    std::vector<SyncJob> jobs;
+    std::vector<std::future<SyncResult>> futures;           // valid once launched
+    std::vector<std::shared_ptr<std::atomic<int>>> cancel;  // one flag per job
+    std::vector<char> state;        // 0 = waiting, 1 = running, 2 = finished
+    std::vector<SyncResult> results;
+    int maxParallel = 1;            // launch window ("Parallel processing")
+    int nextToLaunch = 0;
+    int running = 0;
+    int peakRunning = 0;            // most jobs ever in flight at once
+    int finished = 0;
+    int done = 0, failed = 0, cancelled = 0;
+    int verifiedPassed = 0, verifyFlagged = 0;
+    qint64 startMSecs = 0;
+    quint64 outRate = 0;
+    uint outBits = 0;
+    bool filter = false;
+    QTimer* timer = nullptr;
+
+    // Torn down mid-run (the window is closing): cancel every job first, so
+    // the futures' destructors — which wait for their threads — return in
+    // moments instead of after the cuts.
+    ~SyncRun()
+    {
+        for (auto& c : cancel)
+            c->store(1);
+    }
+};
+
 // --- Constructor -----------------------------------------------------------
 
 SyncEditTab::SyncEditTab(QWidget* parent)
@@ -142,17 +194,23 @@ SyncEditTab::SyncEditTab(QWidget* parent)
         QSettings s;
         m_verifyCheck->setChecked(s.value(QStringLiteral("sync/verify"), true).toBool());
     }
-    if (!fc_sox_available())
-        m_statusLabel->setText(tr("WARNING: SoX not found (bundled or PATH) — processing will fail."));
+    {
+        QByteArray why(600, '\0');
+        if (fc_sox_problem(why.data(), why.size()) != 0)
+            m_statusLabel->setText(tr("WARNING: %1").arg(QString::fromUtf8(why.constData())));
+    }
 }
 
 // --- Queue management --------------------------------------------------------
 
 int SyncEditTab::addInputFiles(const QStringList& files)
 {
-    if (m_running || m_probingCount > 0)
+    // Adding is refused only while a run is in flight. It used to be refused
+    // while ANY probe was still running too — a second file dropped while
+    // the first was being probed was turned away as "already in the set".
+    if (m_running)
         return 0;
-    int added = 0;
+    QStringList fresh;
     for (const QString& raw : files) {
         const QString in = normalizeInputPath(raw);
         if (in.isEmpty())
@@ -161,20 +219,20 @@ int SyncEditTab::addInputFiles(const QStringList& files)
             continue;
         m_inputs.append(in);
         m_rowOfInput.insert(queuedFileKey(in), m_inputs.size() - 1);
-        ++added;
+        fresh.append(in);
     }
-    if (added > 0) {
+    if (!fresh.isEmpty()) {
         refreshQueueTable();
-        m_statusLabel->setText(tr("Added %1 file(s). Probing…").arg(added));
-        for (int row = m_inputs.size() - added; row < m_inputs.size(); ++row)
-            startProbe(row);
+        m_statusLabel->setText(tr("Added %1 file(s). Probing…").arg(fresh.size()));
+        for (const QString& in : std::as_const(fresh))
+            startProbe(in);
     }
-    return added;
+    return fresh.size();
 }
 
 void SyncEditTab::addFilesDialog()
 {
-    if (m_running || m_probingCount > 0)
+    if (m_running)
         return;
     const QString startDir = m_inputs.isEmpty()
         ? QDir::homePath()
@@ -192,7 +250,7 @@ void SyncEditTab::addFilesDialog()
 
 void SyncEditTab::removeSelected()
 {
-    if (m_running || m_probingCount > 0 || m_inputs.isEmpty())
+    if (m_running || m_inputs.isEmpty())
         return;
     const QList<QTableWidgetItem*> selected = m_queue->selectedItems();
     if (selected.isEmpty()) {
@@ -225,7 +283,7 @@ void SyncEditTab::removeSelected()
 
 void SyncEditTab::clearQueue()
 {
-    if (m_running || m_probingCount > 0 || m_inputs.isEmpty())
+    if (m_running || m_inputs.isEmpty())
         return;
     m_inputs.clear();
     m_probeInfo.clear();
@@ -236,77 +294,64 @@ void SyncEditTab::clearQueue()
 
 // --- Probe (off-thread, the MainWindow model) --------------------------------
 
-void SyncEditTab::startProbe(int row)
+void SyncEditTab::startProbe(const QString& input)
 {
-    if (row < 0 || row >= m_inputs.size())
-        return;
-    const QString key = queuedFileKey(m_inputs.at(row));
-    m_probeRowOfKey.insert(key, row);
+    const QString key = queuedFileKey(input);
     ++m_probingCount;
 
-    const QString path = m_inputs.at(row);
     auto* watcher = new QFutureWatcher<SyncProbeTask>(this);
     connect(watcher, &QFutureWatcher<SyncProbeTask>::finished,
             this, [this, watcher, key]() {
         watcher->deleteLater();
         const SyncProbeTask task = watcher->result();
-        // Inline probe completion (avoids the extra slot indirection).
-        m_probeRowOfKey.remove(key);
         --m_probingCount;
-        SyncProbeInfo info;
-        if (task.probe.ok) {
-            info.ok = true;
-            info.realRateHz = task.probe.real_rate_hz;
-            info.isRf = task.probe.is_rf != 0;
-            info.totalSamples = task.probe.total_samples;
-            info.totalKnown = task.probe.total_samples_known != 0;
-            info.totalSeconds = info.realRateHz > 0.0
-                ? double(info.totalSamples) / info.realRateHz : 0.0;
-            info.format = task.probe.format;
-            info.bits = task.probe.bits_per_sample;
-            info.channels = task.probe.channels;
-        } else {
-            info.ok = false;
-            info.error = QString::fromUtf8(task.probe.error);
-        }
-        m_probeInfo.insert(key, info);
-
-        const int r = m_rowOfInput.value(key, -1);
-        if (r >= 0 && r < m_queue->rowCount()) {
-            if (info.ok) {
-                m_queue->item(r, 1)->setText(formatName(info.format));
-                m_queue->item(r, 2)->setText(
-                    info.isRf
-                        ? QStringLiteral("%1 MSPS").arg(info.realRateHz / 1e6, 0, 'f', 1)
-                        : QStringLiteral("%1 Hz").arg(info.realRateHz, 0, 'f', 0));
-                m_queue->item(r, 3)->setText(info.totalKnown
-                    ? secsToHms(info.totalSeconds) : tr("unknown"));
-                setRowStatus(r, tr("Ready"), QStringLiteral("#2d8a4e"));
+        // The file may have been removed (or the set cleared) while its probe
+        // ran: drop the result. Rows are looked up by key, never by the row
+        // index the probe started on — the table may have changed since.
+        const int row = m_rowOfInput.value(key, -1);
+        if (row >= 0) {
+            SyncProbeInfo info;
+            if (task.probe.ok) {
+                info.ok = true;
+                info.realRateHz = task.probe.real_rate_hz;
+                info.isRf = task.probe.is_rf != 0;
+                info.totalSamples = task.probe.total_samples;
+                info.totalKnown = task.probe.total_samples_known != 0;
+                info.totalSeconds = info.realRateHz > 0.0
+                    ? double(info.totalSamples) / info.realRateHz : 0.0;
+                info.format = task.probe.format;
+                info.bits = task.probe.bits_per_sample;
+                info.channels = task.probe.channels;
             } else {
-                m_queue->item(r, 1)->setText(tr("error"));
-                m_queue->item(r, 2)->setText(tr("—"));
-                m_queue->item(r, 3)->setText(tr("—"));
-                setRowStatus(r, tr("Probe failed"), QStringLiteral("#c0392b"));
+                info.ok = false;
+                info.error = QString::fromUtf8(task.probe.error);
             }
+            m_probeInfo.insert(key, info);
+            renderRow(row);
         }
 
         if (m_probingCount == 0) {
             refreshPreview();
-            const int failed = std::count_if(m_probeInfo.cbegin(), m_probeInfo.cend(),
-                                              [](const SyncProbeInfo& p) { return !p.ok; });
+            int failed = 0;
+            for (const QString& in : std::as_const(m_inputs)) {
+                const auto it = m_probeInfo.constFind(queuedFileKey(in));
+                if (it != m_probeInfo.constEnd() && !it->ok)
+                    ++failed;
+            }
             m_statusLabel->setText(failed > 0
-                ? tr("%1 of %2 probed OK (%3 failed).")
-                    .arg(m_probeInfo.size() - failed).arg(m_probeInfo.size()).arg(failed)
+                ? tr("%1 of %2 probed OK (%3 failed — see the Status column).")
+                    .arg(m_inputs.size() - failed).arg(m_inputs.size()).arg(failed)
                 : tr("%1 file(s) probed. Set the time range, then Process.")
-                    .arg(m_probeInfo.size()));
-            m_processBtn->setEnabled(m_inputs.size() > 0 && failed < m_inputs.size());
+                    .arg(m_inputs.size()));
+            if (m_autoArmed)
+                automationStep();
         }
     });
 
-    watcher->setFuture(QtConcurrent::run([path]() {
+    watcher->setFuture(QtConcurrent::run([input]() {
         SyncProbeTask task;
-        task.path = path;
-        fc_probe(path.toUtf8().constData(), &task.probe);
+        task.path = input;
+        fc_probe(input.toUtf8().constData(), &task.probe);
         return task;
     }));
 }
@@ -407,7 +452,7 @@ void SyncEditTab::refreshPreview()
         return;
     }
     m_previewLabel->setText(lines.join(QLatin1Char('\n')));
-    m_processBtn->setEnabled(m_probingCount == 0);
+    m_processBtn->setEnabled(m_probingCount == 0 && !m_running);
 }
 
 // --- Process --------------------------------------------------------------------
@@ -430,14 +475,6 @@ void SyncEditTab::processQueue()
     }
 
     // Collect the per-file jobs (probe-derived sample counts).
-    struct SyncJob {
-        QString input;
-        QString output;
-        quint64 startSamples;
-        quint64 lengthSamples;
-        SyncProbeInfo info;
-        int row;
-    };
     std::vector<SyncJob> jobs;
     QSet<QString> reserved;
     const quint64 modeHz = m_modeCombo->currentData().toULongLong();
@@ -461,10 +498,14 @@ void SyncEditTab::processQueue()
         } else {
             lenSamp = quint64(std::round(cutLen * info.realRateHz));
             if (info.totalKnown && startSamp + lenSamp > info.totalSamples)
-                lenSamp = info.totalSamples - startSamp;
+                lenSamp = info.totalSamples > startSamp
+                    ? info.totalSamples - startSamp : 0;
         }
-        if (lenSamp == 0)
+        if (lenSamp == 0) {
+            setRowStatus(row, tr("Skipped — the time range is outside this file"),
+                         QStringLiteral("#b8860b"));
             continue;
+        }
 
         SyncJob job;
         job.input = input;
@@ -472,7 +513,7 @@ void SyncEditTab::processQueue()
             canonicalSyncOutputPath(input, outDir, modeHz, bits), reserved);
         job.startSamples = startSamp;
         job.lengthSamples = lenSamp;
-        job.info = info;
+        job.isRf = info.isRf;
         job.row = row;
         jobs.push_back(std::move(job));
     }
@@ -523,152 +564,327 @@ void SyncEditTab::processQueue()
         }
     }
 
+    // Make the output directory if it is not there yet (the Chop tab does).
+    if (!outDir.isEmpty() && !QDir().exists(outDir) && !QDir().mkpath(outDir)) {
+        m_statusLabel->setText(tr("Cannot create the output directory: %1").arg(outDir));
+        return;
+    }
+
     // Apply the bit-perfect verify preference before any job launches (the
     // core reads the global flag per chop).
     fc_set_verify_output(m_verifyCheck->isChecked() ? 1 : 0);
 
-    // --- Run (the Batch tab's sliding-window pump loop model) ---
+    // --- Run: a heap-owned SyncRun pumped by a timer (see SyncRun) ---
+    auto run = std::make_shared<SyncRun>();
+    const size_t n = jobs.size();
+    run->jobs = std::move(jobs);
+    run->futures.resize(n);
+    run->state.assign(n, 0);
+    run->results.resize(n);
+    run->cancel.reserve(n);
+    for (size_t i = 0; i < n; ++i)
+        run->cancel.push_back(std::make_shared<std::atomic<int>>(0));
+    // "Parallel processing" off = one file at a time. (The checkbox was read
+    // into a variable nothing used: every job always started at once.)
+    run->maxParallel = m_parallelCheck->isChecked()
+        ? std::max(1, QThread::idealThreadCount()) : 1;
+    run->startMSecs = QDateTime::currentMSecsSinceEpoch();
+    run->outRate = modeHz;
+    run->outBits = bits;
+    run->filter = filter;
+
+    const bool announcedSkips = m_statusLabel->text().contains(QLatin1String("skipped"));
+    m_run = run;
     m_running = true;
-    const qint64 runStartMSecs = QDateTime::currentMSecsSinceEpoch();
-    m_stopRequested.store(false);
+    m_stopRequested = false;
     setControlsEnabled(false);
     m_stopBtn->setEnabled(true);
-    m_progress->setRange(0, int(jobs.size()));
+    m_stopBtn->setText(tr("Stop"));
+    m_progress->setRange(0, int(n));
     m_progress->setValue(0);
+    for (const SyncJob& job : run->jobs)
+        setRowStatus(job.row, tr("Queued"));
+    if (!announcedSkips)
+        m_statusLabel->setText(tr("Processing %1 file(s)…").arg(n));
 
-    const int maxThreads = m_parallelCheck->isChecked()
-        ? std::max(1, QThread::idealThreadCount()) : 1;
-    const int totalJobs = int(jobs.size());
+    run->timer = new QTimer(this);
+    run->timer->setInterval(30);
+    connect(run->timer, &QTimer::timeout, this, &SyncEditTab::pumpRun);
+    run->timer->start();
+    pumpRun(); // launch the first window now, not one tick later
+}
 
-    m_cancelFlags.clear();
-    m_cancelFlags.resize(jobs.size());
-    for (auto& f : m_cancelFlags)
-        f = std::make_unique<std::atomic<int>>(0);
+// One tick of the run: collect finished jobs, honour Stop, fill the launch
+// window, finish when everything is accounted for. Runs on the GUI thread;
+// nothing here blocks.
+void SyncEditTab::pumpRun()
+{
+    const std::shared_ptr<SyncRun> run = m_run; // keep it alive through this tick
+    if (!run)
+        return;
+    const int total = int(run->jobs.size());
 
-    std::vector<std::future<SyncResult>> futures;
-    futures.reserve(jobs.size());
+    // 1. Collect whatever has finished.
+    for (int i = 0; i < total; ++i) {
+        if (run->state[size_t(i)] != 1)
+            continue;
+        auto& fut = run->futures[size_t(i)];
+        if (fut.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+            continue;
+        SyncResult res;
+        try {
+            res = fut.get();
+        } catch (...) {
+            res.ok = false;
+            res.message = tr("the job threw an exception");
+        }
+        run->state[size_t(i)] = 2;
+        --run->running;
+        ++run->finished;
+        const SyncJob& job = run->jobs[size_t(i)];
+        if (res.cancelled) {
+            setRowStatus(job.row, tr("Cancelled (after %1)")
+                             .arg(formatElapsedMSecs(res.elapsedMSecs)),
+                         QStringLiteral("#b8860b"));
+            ++run->cancelled;
+        } else if (res.ok) {
+            if (res.verify.startsWith(QLatin1String("verify: PASS")))
+                ++run->verifiedPassed;
+            else if (!res.verify.isEmpty())
+                ++run->verifyFlagged;
+            QString text = tr("Done in %1 — %2").arg(
+                formatElapsedMSecs(res.elapsedMSecs),
+                QDir::toNativeSeparators(job.output));
+            if (!res.verify.isEmpty())
+                text += QLatin1Char('\n') + res.verify;
+            setRowStatus(job.row, text,
+                res.verify.startsWith(QLatin1String("verify: FAILED"))
+                    ? QStringLiteral("#b8860b")
+                    : QStringLiteral("#2d8a4e"));
+            ++run->done;
+        } else {
+            setRowStatus(job.row, tr("Failed (after %1) — %2").arg(
+                formatElapsedMSecs(res.elapsedMSecs), res.message.trimmed()),
+                QStringLiteral("#c0392b"));
+            ++run->failed;
+        }
+        run->results[size_t(i)] = std::move(res);
+        m_progress->setValue(run->finished);
+    }
 
-    for (size_t i = 0; i < jobs.size(); ++i) {
-        const auto& job = jobs[i];
-        auto* cancelFlag = m_cancelFlags[i].get();
-        const int row = job.row;
+    // 2. Stop: cancel the running jobs, and never start the waiting ones.
+    if (m_stopRequested) {
+        for (auto& c : run->cancel)
+            c->store(1);
+        for (int i = 0; i < total; ++i) {
+            if (run->state[size_t(i)] != 0)
+                continue;
+            run->state[size_t(i)] = 2;
+            ++run->finished;
+            ++run->cancelled;
+            run->results[size_t(i)].cancelled = true;
+            setRowStatus(run->jobs[size_t(i)].row, tr("Cancelled (not started)"),
+                         QStringLiteral("#b8860b"));
+        }
+        run->nextToLaunch = total;
+        m_progress->setValue(run->finished);
+    }
 
-        const quint64 outRate = modeHz;
-        const uint outBits = bits;
-        const bool doFilter = filter;
-        const qint32 basic = (outRate > 0 && doFilter && job.info.isRf) ? 1 : 0;
-        const qint32 isRf = job.info.isRf ? 1 : 0;
+    // 3. Fill the launch window.
+    while (run->running < run->maxParallel && run->nextToLaunch < total) {
+        const int i = run->nextToLaunch++;
+        const SyncJob& job = run->jobs[size_t(i)];
+        // The worker shares ownership of its flag: the pointer it hands to
+        // the core stays valid whatever happens to the tab meanwhile.
+        const std::shared_ptr<std::atomic<int>> flag = run->cancel[size_t(i)];
         const QString inPath = job.input;
         const QString outPath = job.output;
         const quint64 startSamp = job.startSamples;
         const quint64 lenSamp = job.lengthSamples;
-
-        futures.push_back(std::async(std::launch::async,
+        const quint64 outRate = run->outRate;
+        const uint outBits = run->outBits;
+        const qint32 basic = (outRate > 0 && run->filter && job.isRf) ? 1 : 0;
+        const qint32 isRf = job.isRf ? 1 : 0;
+        setRowStatus(job.row, tr("Working…"));
+        run->futures[size_t(i)] = std::async(std::launch::async,
             [inPath, outPath, startSamp, lenSamp, outRate, outBits, basic,
-             isRf, cancelFlag]() -> SyncResult {
+             isRf, flag]() -> SyncResult {
+            SyncResult res;
             const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
+            if (flag->load() != 0) { // stopped before it started
+                res.cancelled = true;
+                return res;
+            }
             FcChopResult r{};
             fc_chop_ex(inPath.toUtf8().constData(), outPath.toUtf8().constData(),
                         startSamp, lenSamp, outRate, outBits, basic, isRf,
-                        &r, reinterpret_cast<const int32_t*>(cancelFlag));
-            SyncResult res;
+                        &r, reinterpret_cast<const int32_t*>(flag.get()));
             res.ok = r.ok != 0;
             res.message = QString::fromUtf8(r.stderr_buf);
             // Surface the bit-perfect verify verdict (data-handling safety,
             // the same note the Chop tab shows).
-            for (const QString& line : res.message.split('\n')) {
+            for (const QString& line : res.message.split(QLatin1Char('\n'))) {
                 const QString t = line.trimmed();
                 if (t.startsWith(QLatin1String("verify:")))
                     res.verify = t;
             }
             res.elapsedMSecs = QDateTime::currentMSecsSinceEpoch() - t0;
-            if (cancelFlag->load() != 0)
+            if (!res.ok && flag->load() != 0)
                 res.cancelled = true;
             return res;
-        }));
+        });
+        run->state[size_t(i)] = 1;
+        ++run->running;
+        run->peakRunning = std::max(run->peakRunning, run->running);
     }
 
-    // Sliding-window pump: join futures as they complete, via a zero-timeout
-    // timer so the GUI thread stays alive (Stop works, the table updates).
-    auto* pumpTimer = new QTimer(this);
-    pumpTimer->setInterval(0);
-    int joined = 0, done = 0, failed = 0, cancelledCount = 0;
-    int verifiedPassed = 0, verifyFlagged = 0;
-    connect(pumpTimer, &QTimer::timeout, this, [this, pumpTimer, &futures,
-            &joined, &done, &failed, &cancelledCount, totalJobs, &jobs,
-            &runStartMSecs, &verifiedPassed, &verifyFlagged]() {
-        // Stop requested: cancel any not-yet-joined jobs.
-        if (m_stopRequested.load()) {
-            for (size_t i = joined; i < m_cancelFlags.size(); ++i)
-                m_cancelFlags[i]->store(1);
-        }
-        // Join any that are ready (non-blocking, check the oldest).
-        while (joined < totalJobs) {
-            auto& fut = futures[joined];
-            if (fut.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
-                break;
-            const auto& job = jobs[joined];
-            const SyncResult res = fut.get();
-            if (res.cancelled) {
-                setRowStatus(job.row, tr("Cancelled (after %1)")
-                                 .arg(formatElapsedMSecs(res.elapsedMSecs)),
-                             QStringLiteral("#b8860b"));
-                ++cancelledCount;
-            } else if (res.ok) {
-                if (res.verify.startsWith(QLatin1String("verify: PASS")))
-                    ++verifiedPassed;
-                else if (!res.verify.isEmpty())
-                    ++verifyFlagged;
-                QString text = tr("Done in %1 — %2").arg(
-                    formatElapsedMSecs(res.elapsedMSecs),
-                    QDir::toNativeSeparators(job.output));
-                if (!res.verify.isEmpty())
-                    text += QLatin1Char('\n') + res.verify;
-                setRowStatus(job.row, text,
-                    res.verify.startsWith(QLatin1String("verify: FAILED"))
-                        ? QStringLiteral("#b8860b")
-                        : QStringLiteral("#2d8a4e"));
-                ++done;
-            } else {
-                setRowStatus(job.row, tr("Failed (after %1) — %2").arg(
-                    formatElapsedMSecs(res.elapsedMSecs), res.message),
-                    QStringLiteral("#c0392b"));
-                ++failed;
-            }
-            ++joined;
-            m_progress->setValue(joined);
-        }
-        // All done?
-        if (joined >= totalJobs) {
-            pumpTimer->stop();
-            pumpTimer->deleteLater();
-            m_running = false;
-            m_stopRequested.store(false);
-            m_stopBtn->setEnabled(false);
-            setControlsEnabled(true);
-            QString summary = tr("Sync edit done: %1 ok, %2 failed, %3 cancelled. Total time: %4.")
-                .arg(done).arg(failed).arg(cancelledCount)
-                .arg(formatElapsedMSecs(
-                    QDateTime::currentMSecsSinceEpoch() - runStartMSecs));
-            if (verifiedPassed > 0 || verifyFlagged > 0)
-                summary += tr(" Verified: %1 passed, %2 flagged.")
-                               .arg(verifiedPassed).arg(verifyFlagged);
-            m_statusLabel->setText(summary);
-        }
-    });
-    pumpTimer->start();
-    if (!m_statusLabel->text().contains("skipped"))
-        m_statusLabel->setText(tr("Processing %1 file(s)…").arg(jobs.size()));
+    // 4. Everything accounted for?
+    if (run->finished >= total)
+        finishRun();
+}
+
+void SyncEditTab::finishRun()
+{
+    const std::shared_ptr<SyncRun> run = m_run;
+    if (!run)
+        return;
+    if (run->timer) {
+        run->timer->stop();
+        run->timer->deleteLater();
+        run->timer = nullptr;
+    }
+    const bool stopped = m_stopRequested;
+    m_running = false;
+    m_stopRequested = false;
+    m_stopBtn->setEnabled(false);
+    m_stopBtn->setText(tr("Stop"));
+    setControlsEnabled(true);
+    const QString totalTime = formatElapsedMSecs(
+        QDateTime::currentMSecsSinceEpoch() - run->startMSecs);
+    QString summary = (stopped ? tr("Sync edit stopped: %1 ok, %2 failed, %3 cancelled. Total time: %4.")
+                               : tr("Sync edit done: %1 ok, %2 failed, %3 cancelled. Total time: %4."))
+        .arg(run->done).arg(run->failed).arg(run->cancelled).arg(totalTime);
+    if (run->verifiedPassed > 0 || run->verifyFlagged > 0)
+        summary += tr(" Verified: %1 passed, %2 flagged.")
+                       .arg(run->verifiedPassed).arg(run->verifyFlagged);
+    m_statusLabel->setText(summary);
+    writeAutomationReport(summary);
+    m_run.reset(); // every job is finished: nothing left to wait for
+    refreshPreview();
 }
 
 void SyncEditTab::stopProcess()
 {
     if (!m_running)
         return;
-    m_stopRequested.store(true);
+    // The next pump tick cancels the running jobs and drops the waiting ones.
+    m_stopRequested = true;
+    m_stopBtn->setEnabled(false);
+    m_stopBtn->setText(tr("Stopping…"));
     m_statusLabel->setText(tr("Stopping — running jobs are cancelled…"));
-    for (auto& f : m_cancelFlags)
-        f->store(1);
+    if (m_run) {
+        for (auto& c : m_run->cancel)
+            c->store(1);
+    }
+}
+
+// --- CLI-->GUI load testing (FLAC_CHOP_GUI_SYNC_*) ---------------------------
+
+void SyncEditTab::automatedAddAndRun(const QStringList& files, const QStringList& moreFiles,
+                                     const QString& inText, const QString& outText,
+                                     bool autorun)
+{
+    if (m_running)
+        return;
+    m_autoArmed = true;
+    m_autoRun = autorun;
+    m_autoMoreFiles = moreFiles;
+    m_autoIn = inText;
+    m_autoOut = outText;
+    if (addInputFiles(files) == 0 && m_probingCount == 0)
+        QTimer::singleShot(0, this, [this]() { automationStep(); });
+}
+
+void SyncEditTab::setParallelOption(bool on)
+{
+    m_parallelCheck->setChecked(on);
+}
+
+// Called whenever the set has finished probing during an automated launch.
+void SyncEditTab::automationStep()
+{
+    if (!m_autoArmed || m_probingCount > 0 || m_running)
+        return;
+    // Stage 2: add to an already-probed set (the case that used to reset
+    // every existing row to "probing…" for good).
+    if (!m_autoMoreFiles.isEmpty()) {
+        const QStringList more = m_autoMoreFiles;
+        m_autoMoreFiles.clear();
+        if (addInputFiles(more) > 0)
+            return; // their probes re-enter here
+    }
+    m_autoArmed = false;
+    m_inEdit->setText(m_autoIn);
+    m_outEdit->setText(m_autoOut);
+    if (m_autoRun && m_processBtn->isEnabled())
+        processQueue();
+    // No run started (not asked for, nothing to do, everything skipped):
+    // still report the loaded state, or an automated launch would never end.
+    if (!m_running)
+        writeAutomationReport(m_statusLabel->text());
+}
+
+void SyncEditTab::writeAutomationReport(const QString& summary)
+{
+    const QByteArray reportPath = qgetenv("FLAC_CHOP_GUI_TEST_OUT");
+    if (reportPath.isEmpty())
+        return;
+    // The rows exactly as the table shows them.
+    QJsonArray rows;
+    for (int r = 0; r < m_queue->rowCount(); ++r) {
+        QJsonObject o;
+        static const char* kCols[] = { "file", "format", "rate", "duration", "status" };
+        for (int c = 0; c < 5; ++c) {
+            const QTableWidgetItem* it = m_queue->item(r, c);
+            o.insert(QString::fromLatin1(kCols[c]), it ? it->text() : QString());
+        }
+        rows.append(o);
+    }
+    QJsonArray jobs;
+    if (m_run) {
+        for (size_t i = 0; i < m_run->jobs.size(); ++i) {
+            const SyncJob& job = m_run->jobs[i];
+            const SyncResult& res = m_run->results[i];
+            QJsonObject o;
+            o.insert(QStringLiteral("input"), job.input);
+            o.insert(QStringLiteral("output"), job.output);
+            o.insert(QStringLiteral("start_samples"), double(job.startSamples));
+            o.insert(QStringLiteral("length_samples"), double(job.lengthSamples));
+            o.insert(QStringLiteral("status"),
+                     res.cancelled ? QStringLiteral("cancelled")
+                                   : (res.ok ? QStringLiteral("ok") : QStringLiteral("failed")));
+            o.insert(QStringLiteral("verify"), res.verify);
+            o.insert(QStringLiteral("elapsed_ms"), double(res.elapsedMSecs));
+            o.insert(QStringLiteral("output_exists"), QFile::exists(job.output));
+            if (!res.ok && !res.cancelled)
+                o.insert(QStringLiteral("error"), res.message.trimmed());
+            jobs.append(o);
+        }
+    }
+    QJsonObject root;
+    root.insert(QStringLiteral("rows"), rows);
+    root.insert(QStringLiteral("jobs"), jobs);
+    root.insert(QStringLiteral("summary"), summary);
+    root.insert(QStringLiteral("preview"), m_previewLabel ? m_previewLabel->text() : QString());
+    if (m_run) {
+        root.insert(QStringLiteral("max_parallel"), m_run->maxParallel);
+        root.insert(QStringLiteral("peak_running"), m_run->peakRunning);
+    }
+    QFile f(QString::fromLocal8Bit(reportPath));
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    if (qEnvironmentVariableIsSet("FLAC_CHOP_GUI_TEST_QUIT"))
+        QTimer::singleShot(0, qApp, &QCoreApplication::quit);
 }
 
 // --- UI ------------------------------------------------------------------------
@@ -827,18 +1043,55 @@ void SyncEditTab::refreshQueueTable()
         auto* pathItem = new QTableWidgetItem(QDir::toNativeSeparators(in));
         pathItem->setToolTip(in);
         m_queue->setItem(row, 0, pathItem);
-        m_queue->setItem(row, 1, new QTableWidgetItem(tr("probing…")));
-        m_queue->setItem(row, 2, new QTableWidgetItem(tr("—")));
-        m_queue->setItem(row, 3, new QTableWidgetItem(tr("—")));
-        auto* statusItem = new QTableWidgetItem(tr("Probing…"));
-        statusItem->setToolTip(tr("Probing…"));
-        m_queue->setItem(row, 4, statusItem);
+        for (int c = 1; c < 5; ++c)
+            m_queue->setItem(row, c, new QTableWidgetItem());
         m_rowOfInput.insert(queuedFileKey(in), row);
+        renderRow(row);
     }
     m_queueSummaryLabel->setText(m_inputs.isEmpty()
         ? tr("Files in set: none")
         : tr("Files in set: %1").arg(m_inputs.size()));
-    m_processBtn->setEnabled(!m_inputs.isEmpty() && m_probingCount == 0);
+    m_processBtn->setEnabled(!m_inputs.isEmpty() && m_probingCount == 0 && !m_running);
+}
+
+// Fill a row's Format / Rate / Duration / Status cells from what is known
+// about the file NOW: its probe result when it has one, "probing…" only
+// while its probe is really still running. The table is rebuilt on every
+// add and remove, and it used to write "probing…" into every row each time
+// — so adding a second file, or removing one, left all the already-probed
+// rows on "Probing…" for good (nothing was ever going to update them).
+void SyncEditTab::renderRow(int row)
+{
+    if (row < 0 || row >= m_queue->rowCount() || row >= m_inputs.size())
+        return;
+    const auto it = m_probeInfo.constFind(queuedFileKey(m_inputs.at(row)));
+    if (it == m_probeInfo.constEnd()) {
+        m_queue->item(row, 1)->setText(tr("probing…"));
+        m_queue->item(row, 2)->setText(tr("—"));
+        m_queue->item(row, 3)->setText(tr("—"));
+        setRowStatus(row, tr("Probing…"));
+        return;
+    }
+    const SyncProbeInfo& info = *it;
+    if (info.ok) {
+        m_queue->item(row, 1)->setText(formatName(info.format));
+        m_queue->item(row, 2)->setText(
+            info.isRf
+                ? QStringLiteral("%1 MSPS").arg(info.realRateHz / 1e6, 0, 'f', 1)
+                : QStringLiteral("%1 Hz").arg(info.realRateHz, 0, 'f', 0));
+        m_queue->item(row, 3)->setText(info.totalKnown
+            ? secsToHms(info.totalSeconds) : tr("unknown"));
+        setRowStatus(row, tr("Ready"), QStringLiteral("#2d8a4e"));
+    } else {
+        m_queue->item(row, 1)->setText(tr("error"));
+        m_queue->item(row, 2)->setText(tr("—"));
+        m_queue->item(row, 3)->setText(tr("—"));
+        // Say WHY: the reason used to be stored and never shown.
+        setRowStatus(row, info.error.trimmed().isEmpty()
+                         ? tr("Probe failed")
+                         : tr("Probe failed — %1").arg(info.error.trimmed()),
+                     QStringLiteral("#c0392b"));
+    }
 }
 
 void SyncEditTab::setRowStatus(int row, const QString& text, const QString& color)
@@ -880,6 +1133,8 @@ void SyncEditTab::setControlsEnabled(bool enabled)
     m_inEdit->setEnabled(enabled);
     m_outEdit->setEnabled(enabled);
     m_verifyCheck->setEnabled(enabled);
+    m_parallelCheck->setEnabled(enabled);
+    m_overwriteCheck->setEnabled(enabled);
 }
 
 void SyncEditTab::browseOutDir()

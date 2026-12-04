@@ -8,6 +8,9 @@
 # In-tree builds of the copy-in ld-compress-ng subproject
 /ld-compress-ng/build*/
 
+# deps/build-sox-static.sh output (the SoX the Linux AppImage bundles)
+/.deps/
+
 # CI / AppImage packaging scratch (produced by .github/workflows/build.yml)
 /AppDir/
 /dist/

@@ -40,6 +40,11 @@ You should not need to install SoX separately when using
 release downloads however if you build FLAC-Chop from source, SoX still needs to be available on PATH
 (or via `FLAC_CHOP_SOX=/path/to/sox`).
 
+On Debian / Ubuntu / Mint that is `sudo apt install sox libsox-fmt-base`: the distribution's SoX keeps
+its FLAC support in the separate `libsox-fmt-base` package, and a SoX without it cannot cut anything.
+FLAC-Chop checks for this and says so (at start-up and as the reason of a failed cut) instead of
+failing with SoX's `no handler for detected file type`.
+
 
 ## Supported input formats
 
@@ -98,13 +103,19 @@ A Rust core reads the file metadata directly (no `soxi`/`ffprobe` shell-out) and
 
 - Real-time HH:MM:SS duration for RF captures, not the 1000×-wrong header value.
 
-- Handles `total_samples` wrapping past 2³⁶ (recovers the true sample count).
+- Handles `total_samples` wrapping past 2³⁶ (recovers the true sample count) —
+  and cuts anywhere in such a capture. SoX itself cannot seek past the total
+  the header declares, so a cut that reaches beyond it is streamed to SoX from
+  the frame that holds the cut start (found by bisecting the file's own frame
+  headers, a few small reads on a 100 GB capture).
 
 - Reads the MISRC/DdD Vorbis tags (`RF_TOTAL_SAMPLES`, `RF_SAMPLE_RATE`,
   `DURATION_SECONDS`) as the authoritative in-file record.
 
-- Falls back to a sibling `.log`/`.wav` for unfinalized captures, then to an
-  exact FLAC frame-header scan.
+- Unfinalized captures (header total 0): the length is read from the last
+  complete frame — exact and instant, and it stops at the last frame a decoder
+  can actually read when the capture was interrupted mid-frame. A sibling
+  `.log`/`.wav` and a walk over every frame header are the fallbacks.
 
 - Surfaces non-fatal probe warnings (tag-unit corrections, Vorbis
   self-consistency mismatches, scan misalignment) in the GUI and on CLI stderr.
@@ -177,7 +188,14 @@ A Rust core reads the file metadata directly (no `soxi`/`ffprobe` shell-out) and
   never finalized (some MISRC HiFi writers store the real count / 1000), the
   true count is recovered from the `RF_TOTAL_SAMPLES` Vorbis tag and the
   header is repaired in place before cutting — without it SoX refuses every
-  cut past the mis-declared end.
+  cut past the mis-declared end. When the header cannot be repaired — the
+  true count does not fit the 36-bit field, or the source is read-only —
+  nothing is patched and the cut is streamed from the right frame instead.
+
+- The output can never be the input: a cut whose output path is the source
+  file itself (also via a symlink, hard link or another spelling of the path)
+  is refused before anything is written, and a failed or cancelled cut removes
+  whatever it had written.
 
 - Cut outputs are validated (a SoX run that exits 0 but writes a header-only
   file is a hard failure) and the cut's RF Vorbis tags are rewritten to the
@@ -197,7 +215,7 @@ A Rust core reads the file metadata directly (no `soxi`/`ffprobe` shell-out) and
 
 2. The probe runs on a background thread; the "Total (real)" label shows the
    real-time duration and a provenance tag (`vorbis RF_TOTAL_SAMPLES`,
-   `companion file`, `scanned from frames`, or `wrap-corrected +N×2³⁶`). If
+   `companion file`, `counted from the frames`, or `wrap-corrected +N×2³⁶`). If
    the probe emitted non-fatal warnings (e.g. a tag-unit correction), a ⚠ with
    the details is appended to the label and shown in the status line.
 
@@ -280,6 +298,15 @@ FLAC_CHOP_GUI_TEST_OUT=gui_report.json FLAC_CHOP_GUI_TEST_QUIT=1 \
 FLAC_CHOP_GUI_BATCH_FILES='a.lds;b.lds' FLAC_CHOP_GUI_BATCH_RUN=1 \
 FLAC_CHOP_GUI_BATCH_VERIFY=1 FLAC_CHOP_GUI_BATCH_DELETE=0 \
 FLAC_CHOP_GUI_TEST_OUT=batch_report.json FLAC_CHOP_GUI_TEST_QUIT=1 \
+  flac-chop --gui
+
+# Drive a Sync Edit run: build the set (FILES2 is added once FILES have
+# been probed), fill the time range, process, and get the report — the rows
+# as the table shows them plus the per-job results. _SYNC_SERIAL unticks
+# "Parallel processing"; _SYNC_STOP_AFTER_MS presses Stop.
+FLAC_CHOP_GUI_SYNC_FILES='rf.flac;hifi.flac' FLAC_CHOP_GUI_SYNC_FILES2='linear.wav' \
+FLAC_CHOP_GUI_SYNC_IN=00:00:12 FLAC_CHOP_GUI_SYNC_OUT=01:32:40 FLAC_CHOP_GUI_SYNC_RUN=1 \
+FLAC_CHOP_GUI_TEST_OUT=sync_report.json FLAC_CHOP_GUI_TEST_QUIT=1 \
   flac-chop --gui
 
 # The parity gate: one fixture through BOTH surfaces, asserting equal
@@ -368,10 +395,15 @@ SoX, not of the files):
   precision") skips SoX entirely and runs decode → trim → re-encode in Rust,
   since SoX can neither read nor write 12-bit FLAC.
 
+Either way the decode starts at the frame that holds the cut, not at the
+start of the capture: a cut an hour into a tape takes as long as its own
+length, not as long as the hour before it.
+
 ## Status & Limitations
 
-- No progress percentage during a cut (SoX doesn't emit sample progress to a
-  captured pipe easily); the GUI shows a busy indicator instead.
+- The Chop tab's progress percentage follows the samples SoX has written; a
+  plain trim of a true 12-bit source (done without SoX) and the second pass
+  of a 6-bit / 12-bit output run without one.
 - 6-bit RF output is emulated by pure bit-shift requantization to 6-bit
   precision stored in an 8-bit FLAC container, with no dither (SoX/FLAC
   cannot encode true 6-bit FLAC directly; dithering was removed as it adds

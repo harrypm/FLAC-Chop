@@ -96,6 +96,7 @@ pub fn set_verify_output(on: bool) {
 /// stderr line with `\r`; the raw byte stream accumulates every intermediate
 /// repaint, which alone can overflow the 1024-byte FFI stderr buffer and
 /// push the final notes (the compressed summary, the verify verdict) out.
+#[cfg(not(feature = "static-sox"))]
 fn collapse_cr_lines(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for (i, line) in raw.split('\n').enumerate() {
@@ -110,21 +111,97 @@ fn collapse_cr_lines(raw: &str) -> String {
     out
 }
 
-/// Parse SoX's `-S` "overall:X.XX%" from a chunk of stderr output.
-/// SoX writes progress with `\r` (carriage return), not newlines, so the
-/// reader feeds raw chunks and we search the last occurrence of "overall:".
-fn parse_sox_overall_progress(chunk: &str) -> Option<u32> {
-    let pos = chunk.rfind("overall:")?;
-    let after = chunk[pos + 8..].trim_start();
-    let pct_pos = after.find('%')?;
-    let num_str = &after[..pct_pos];
-    let pct: f64 = num_str.parse().ok()?;
-    Some((pct as u32).min(100))
+/// Reduce a SoX `-S` stderr capture to what SoX actually had to SAY.
+///
+/// `-S` is only there to drive the progress bar, but it also makes SoX print
+/// a description of the input (`Input File : …`, rate, duration, and every
+/// one of the source's Vorbis comments), a status line it repaints in place,
+/// and a closing `Done.`. None of that is a diagnostic, and all of it used to
+/// land in the result notes — on a tagged capture it filled the 1024-byte
+/// FFI buffer and pushed the verify verdict and the checksum out of it.
+///
+/// What survives: everything else, verbatim — `sox WARN …` / `sox FAIL …`
+/// lines (also when SoX appended one to a status line, which it does because
+/// the status line has no newline of its own) and anything the loader or a
+/// library printed.
+#[cfg(not(feature = "static-sox"))]
+fn clean_sox_stderr(raw: &str) -> String {
+    let text = collapse_cr_lines(raw);
+    let mut out: Vec<&str> = Vec::new();
+    let mut in_info_block = false;
+    for line in text.split('\n') {
+        let t = line.trim_end();
+        if in_info_block {
+            // The description block runs to the first blank line.
+            if t.trim().is_empty() {
+                in_info_block = false;
+            }
+            continue;
+        }
+        let lead = t.trim_start();
+        if lead.is_empty() || lead == "Done." || lead == "Aborted." {
+            continue;
+        }
+        if lead.starts_with("Input File") && lead["Input File".len()..].trim_start().starts_with(':') {
+            in_info_block = true;
+            continue;
+        }
+        if lead.starts_with("In:") {
+            // A status line: `In:… Out:… [meter] <headroom> Clip:<n>` and then,
+            // sometimes, a message SoX printed on the same line.
+            if let Some(clip) = lead.find("Clip:") {
+                let after = &lead[clip + "Clip:".len()..];
+                let msg = after
+                    .trim_start()
+                    .trim_start_matches(|c: char| !c.is_whitespace())
+                    .trim();
+                if !msg.is_empty() {
+                    out.push(msg);
+                }
+            }
+            continue;
+        }
+        out.push(t);
+    }
+    out.join("\n")
+}
+
+/// The number of samples SoX has written, from the LAST `-S` status line in
+/// a chunk of its stderr: `In:16.7% 00:08:20.00 [00:41:40.00] Out:2.22M […]`.
+///
+/// `Out:` is the one field that tracks a cut's progress whatever the input
+/// is. `In:` is the read position as a share of the WHOLE input — a 20 s cut
+/// an hour into a tape sits at "61.2%" from start to finish, reads 0% for a
+/// stdin feed, and runs past 100% when the header total has wrapped. (The
+/// first version of the progress bar looked for an `overall:` field that no
+/// SoX release prints, so it never moved.)
+///
+/// SoX prints the count to three significant figures with a k/M/G/… suffix
+/// (`lsx_sigfigs3`): `0`, `999`, `1.00k`, `525k`, `2.22M`, `12.3M`, `1.05G`.
+#[cfg(not(feature = "static-sox"))]
+fn parse_sox_out_samples(chunk: &str) -> Option<u64> {
+    let pos = chunk.rfind("Out:")?;
+    let token: &str = chunk[pos + 4..].split_whitespace().next()?;
+    let digits_end = token
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(token.len());
+    let value: f64 = token[..digits_end].parse().ok()?;
+    let scale = match &token[digits_end..] {
+        "" => 1e0,
+        "k" => 1e3,
+        "M" => 1e6,
+        "G" => 1e9,
+        "T" => 1e12,
+        "P" => 1e15,
+        "E" => 1e18,
+        _ => return None,
+    };
+    Some((value * scale) as u64)
 }
 
 /// Parse ld-compress-ng's `--progress` stderr line — `compressing: 42% (100
-/// MiB/240 MiB, ...)` — updating one line with `\r`. Same contract as
-/// [`parse_sox_overall_progress`]: fed raw chunks, returns the last percentage.
+/// MiB/240 MiB, ...)` — updating one line with `\r`. Fed raw chunks, returns
+/// the last percentage.
 #[cfg(not(feature = "static-sox"))]
 fn parse_ldc_progress(chunk: &str) -> Option<u32> {
     let marker = "compressing:";
@@ -134,6 +211,63 @@ fn parse_ldc_progress(chunk: &str) -> Option<u32> {
     let num_str = &after[..pct_pos];
     let pct: f64 = num_str.parse().ok()?;
     Some((pct as u32).min(100))
+}
+
+/// Which program a child process is: it decides how its stderr is read (the
+/// progress line format, what counts as chatter) and what a failure to start
+/// it is called.
+#[cfg(not(feature = "static-sox"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Sox,
+    Ldc,
+}
+
+#[cfg(not(feature = "static-sox"))]
+impl Tool {
+    fn name(self) -> &'static str {
+        match self {
+            Tool::Sox => "sox",
+            Tool::Ldc => "ld-compress-ng",
+        }
+    }
+}
+
+/// What a child's stderr contributes to the 0-100 progress the GUI polls.
+#[cfg(not(feature = "static-sox"))]
+#[derive(Clone, Copy)]
+enum Progress {
+    /// Samples written so far (SoX `Out:`) over the samples the cut will
+    /// write. Held at 99 until the child exits: the count is rounded to three
+    /// figures, so it can read "done" a moment early.
+    SoxOut { expected: u64 },
+    /// ld-compress-ng's own percentage.
+    LdcPercent,
+    /// Report nothing: a second pass of a cut, or a parallel batch job (the
+    /// one global progress value belongs to the single Chop-tab cut — a batch
+    /// job writing to it would make that bar jump around).
+    Silent,
+}
+
+#[cfg(not(feature = "static-sox"))]
+impl Progress {
+    fn read(self, stderr_tail: &str) -> Option<u32> {
+        match self {
+            Progress::SoxOut { expected } => {
+                let done = parse_sox_out_samples(stderr_tail)?;
+                if expected == 0 {
+                    return None;
+                }
+                Some(((done as f64 / expected as f64) * 100.0).min(99.0) as u32)
+            }
+            Progress::LdcPercent => parse_ldc_progress(stderr_tail),
+            Progress::Silent => None,
+        }
+    }
+
+    fn reports(self) -> bool {
+        !matches!(self, Progress::Silent)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -240,6 +374,7 @@ pub struct ChopOptions {
 /// SoX sees for the equivalent FLAC) or the real rate for audio.
 /// Returns Err when a raw file has no derivable rate (the probe requires an
 /// `<n>msps` filename hint, so this mirrors the probe's own hard error).
+#[cfg_attr(feature = "static-sox", allow(dead_code))] // the CLI backend's; unit-tested in both
 fn sox_input_args(
     fmt: InputFormat,
     in_path: &str,
@@ -343,18 +478,27 @@ fn rf_filter_cutoff_khz(output_rate_hz: u64) -> Option<u32> {
     }
 }
 
+/// The header-only probe of a native FLAC input that the cut path's
+/// decisions share ([`probe::probe_headers`]: no length lookup, no scan, no
+/// repeated warnings). `None` for any other format, and for a FLAC whose
+/// header cannot be read (SoX then reports the problem in its own words).
+fn flac_header_probe(fmt: InputFormat, in_path: &str) -> Option<probe::ProbeResult> {
+    if fmt != InputFormat::Flac {
+        return None;
+    }
+    let p = probe::probe_headers(Path::new(in_path));
+    p.ok.then_some(p)
+}
+
 /// Detect a true 12-bit FLAC source: returns the FLAC header (rate, channels)
 /// when the input is a FLAC whose STREAMINFO declares 12 bits. Such files
 /// cannot be read by SoX/libSoX at all (non-byte-aligned bit depth — see the
 /// note in `chop_with_options`), so every cut of one must come from a claxon
 /// decode instead. Shared by both backends (the static-sox backend uses it
 /// only to reject the input with a clear message).
-fn twelve_bit_flac_source(fmt: InputFormat, in_path: &str) -> Option<(u32, u32)> {
-    if fmt != InputFormat::Flac {
-        return None;
-    }
-    let p = probe::probe(Path::new(in_path));
-    if p.ok && p.bits_per_sample == 12 && p.header_sample_rate > 0 && p.channels > 0 {
+fn twelve_bit_flac_source(flac: Option<&probe::ProbeResult>) -> Option<(u32, u32)> {
+    let p = flac?;
+    if p.bits_per_sample == 12 && p.header_sample_rate > 0 && p.channels > 0 {
         Some((p.header_sample_rate as u32, p.channels as u32))
     } else {
         None
@@ -376,7 +520,8 @@ pub struct ChopResult {
 mod shelldet {
     use std::env;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex;
 
     fn binary_name() -> &'static str {
         if cfg!(windows) {
@@ -410,13 +555,83 @@ mod shelldet {
     fn can_run(program: &Path) -> bool {
         Command::new(program)
             .arg("--version")
+            .stdin(Stdio::null())
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
     }
 
-    pub(super) fn resolve() -> Option<PathBuf> {
-        candidates().into_iter().find(|p| can_run(p))
+    /// Does this SoX have a FLAC handler? `sox --help-format flac` prints
+    /// `Format: flac …` when it does and `Cannot find a format called
+    /// `flac'.` when it does not. Anything else (a fork with different
+    /// wording) is taken as yes — a real lack then shows up as SoX's own
+    /// error on the first cut instead of a false refusal here.
+    ///
+    /// Why this is asked at all: Debian/Ubuntu build SoX with its formats as
+    /// separate plugins, loaded from a path compiled into libsox
+    /// (`/usr/lib/<triplet>/sox/libsox_fmt_flac.so`, package
+    /// libsox-fmt-base). A copy of that `sox` bundled into an AppImage runs
+    /// fine and answers `--version`, but on a machine without those plugins
+    /// it cannot open a single FLAC — every cut failed with "no handler for
+    /// detected file type `flac'".
+    fn has_flac(program: &Path) -> bool {
+        let probe = Command::new(program)
+            .args(["--help-format", "flac"])
+            .stdin(Stdio::null())
+            .output()
+            .ok();
+        match probe {
+            Some(o) => {
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                !text.contains("Cannot find a format")
+            }
+            None => true,
+        }
+    }
+
+    /// The successful resolution, remembered per `FLAC_CHOP_SOX` value: the
+    /// lookup spawns up to two processes per candidate and used to run again
+    /// for every cut. Failures are never cached — installing SoX while the
+    /// app is open must take effect on the next try.
+    static RESOLVED: Mutex<Option<(String, PathBuf)>> = Mutex::new(None);
+
+    /// The `sox` to run: the first candidate (FLAC_CHOP_SOX, beside the app,
+    /// PATH) that starts AND can handle FLAC. A bundled SoX that lost its
+    /// FLAC plugin is passed over for a working one on PATH. Err carries the
+    /// message to show the user.
+    pub(super) fn resolve() -> Result<PathBuf, String> {
+        let key = env::var("FLAC_CHOP_SOX").unwrap_or_default();
+        if let Ok(guard) = RESOLVED.lock() {
+            if let Some((k, p)) = guard.as_ref() {
+                if *k == key {
+                    return Ok(p.clone());
+                }
+            }
+        }
+        let mut without_flac: Option<PathBuf> = None;
+        for cand in candidates() {
+            if !can_run(&cand) {
+                continue;
+            }
+            if has_flac(&cand) {
+                if let Ok(mut guard) = RESOLVED.lock() {
+                    *guard = Some((key, cand.clone()));
+                }
+                return Ok(cand);
+            }
+            without_flac.get_or_insert(cand);
+        }
+        Err(match without_flac {
+            Some(p) => format!(
+                "SoX was found ({}) but it has no FLAC support, so it cannot cut anything — its FLAC format handler is missing. On Debian/Ubuntu/Mint install it with `sudo apt install libsox-fmt-base`; otherwise install a SoX built with FLAC, or point FLAC_CHOP_SOX at one.",
+                p.display()
+            ),
+            None => "SoX was not found — FLAC-Chop runs the `sox` program for every cut. Linux: `sudo apt install sox libsox-fmt-base` (or your distribution's sox package); macOS: `brew install sox`; Windows: keep the bundled sox.exe beside flac-chop.exe. FLAC_CHOP_SOX=<full path to sox> overrides the search.".to_string(),
+        })
     }
 }
 
@@ -525,7 +740,13 @@ fn run_ldc_compress(
     cmd.arg("--progress");
     cmd.arg(in_path);
     cmd.arg(out_path);
-    let (status, stderr) = match run_sox_child(cmd, None, cancel, parse_ldc_progress) {
+    // Only the single (Chop tab / CLI) cut drives the global progress value.
+    let progress = if matches!(cancel, Cancel::Global) {
+        Progress::LdcPercent
+    } else {
+        Progress::Silent
+    };
+    let (status, stderr, _) = match run_child(cmd, Tool::Ldc, None, cancel, progress) {
         Ok(v) => v,
         Err(cancelled) => {
             // A killed run stages privately and never publishes; remove any
@@ -545,17 +766,51 @@ fn run_ldc_compress(
     })
 }
 
+/// A stdin feeder: runs on its own thread, writes the child's input stream,
+/// and returns when the stream is complete OR the child has stopped reading.
 #[cfg(not(feature = "static-sox"))]
-/// Spawn a sox command and poll it until exit (supporting cancellation).
-/// `feed` (when Some) is moved to a writer thread that pumps the child's
-/// stdin — used for true 12-bit FLAC sources, which SoX cannot read as files
-/// (see the note in `chop_with_options`); the stream is fed as raw s16.
-fn run_sox_child(
+type Feed = Box<dyn FnOnce(&mut std::process::ChildStdin) -> Result<(), String> + Send>;
+
+/// Write one batch of a stdin feed. `Ok(false)` = the reader closed the pipe:
+/// the feed is over, and that is not an error. SoX stops reading the moment
+/// it has the whole trim window, so on a partial cut the feeder still holds
+/// audio SoX will never ask for; a cancelled or failed child closes the pipe
+/// the same way. The child's exit status and the output validation decide the
+/// cut's outcome, not the feeder.
+///
+/// The feeders must STOP on `Ok(false)`. They used to treat a closed pipe as
+/// a successful write and carry on — a 12-bit feed then decoded the rest of
+/// the capture into a pipe nobody was reading (a core busy for as long as a
+/// full decode takes, after every converted cut), and a cancelled whole-file
+/// `.lds` conversion went on reading the remaining hundreds of gigabytes.
+#[cfg(not(feature = "static-sox"))]
+fn feed_write(sink: &mut impl std::io::Write, buf: &[u8], what: &str) -> Result<bool, String> {
+    match sink.write_all(buf) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(format!("{what}: sox stdin write failed: {e}")),
+    }
+}
+
+#[cfg(not(feature = "static-sox"))]
+/// Spawn a child (SoX or ld-compress-ng) and poll it until exit, supporting
+/// cancellation. `feed` (when Some) runs on a writer thread that pumps the
+/// child's stdin — used for sources SoX cannot read from the file itself:
+/// true 12-bit FLAC (decoded to raw s16), packed `.lds` (unpacked to raw
+/// s16), and FLAC whose STREAMINFO total stops short of the cut (the frames
+/// from the cut on, behind a clean header).
+///
+/// Returns the exit status, the (cleaned) stderr, and the feeder's error if
+/// it reported one. What a feed error means is the caller's call: it may be a
+/// stream cut short (the cut must fail) or a broken frame AFTER everything
+/// the child needed (an interrupted capture's tail — the cut is complete).
+fn run_child(
     mut cmd: Command,
-    feed: Option<Box<dyn FnMut(&mut std::process::ChildStdin) -> Result<(), String> + Send>>,
+    tool: Tool,
+    feed: Option<Feed>,
     cancel: Cancel<'_>,
-    progress: fn(&str) -> Option<u32>,
-) -> Result<(std::process::ExitStatus, String), ChopResult> {
+    progress: Progress,
+) -> Result<(std::process::ExitStatus, String, Option<String>), ChopResult> {
     if feed.is_some() {
         // SoX stops reading (and closes the pipe) once it has the full trim
         // window — on a partial cut of a large capture that happens while the
@@ -563,34 +818,40 @@ fn run_sox_child(
         // SIGPIPE would kill the whole process (the C++ GUI binary does not
         // inherit Rust's SIG_IGN default — observed: exit 141 mid-cut), so
         // ignore it for the feed and let the EPIPE write error be the benign
-        // end-of-feed signal instead (see `make_12bit_s16_feed`).
+        // end-of-feed signal instead (see `feed_write`).
         #[cfg(unix)]
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         }
         cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
     }
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::piped());
+    let idle = || {
+        if progress.reports() {
+            PROGRESS.store(101, Ordering::Relaxed);
+        }
+    };
 
     let mut child = match cmd.spawn() {
-        // spawned below (the stderr reader is set up after the child)
         Ok(c) => c,
         Err(e) => {
-            PROGRESS.store(101, Ordering::Relaxed); // back to idle
+            idle();
             return Err(ChopResult {
                 ok: false,
                 exit_code: -1,
-                stderr: format!("failed to spawn sox: {e}"),
-            })
+                stderr: format!("could not start {}: {e}", tool.name()),
+            });
         }
     };
 
     // Feed stdin from a writer thread (when requested). A feed error is
-    // captured and turned into a cut failure after the child exits — an early
+    // captured and handed to the caller after the child exits — an early
     // drop of the stdin pipe would otherwise look like a normal EOF to sox and
     // silently mask the truncation.
-    let feed_err = feed.map(|mut f| {
+    let feed_err = feed.map(|f| {
         let mut stdin = child.stdin.take().expect("stdin was piped");
         let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
         let slot2 = slot.clone();
@@ -605,12 +866,11 @@ fn run_sox_child(
         slot
     });
 
-    // stderr reader thread: reads stderr continuously, parses the child's
-    // progress line into PROGRESS via the caller-supplied parser (SoX's -S
-    // "overall:X.XX%" or ld-compress-ng's "compressing: NN%"), and accumulates
-    // the text for the error/notes message after exit. EOF is seen when the
-    // child exits (or is killed), and the channel delivers the accumulated
-    // stderr.
+    // stderr reader thread: reads stderr continuously, turns the child's
+    // status line into PROGRESS (SoX `-S` "Out:<samples>" over the expected
+    // count, or ld-compress-ng's "compressing: NN%"), and accumulates the
+    // text for the notes/error message after exit. EOF is seen when the child
+    // exits (or is killed), and the channel delivers the accumulated stderr.
     let mut stderr_handle = child.stderr.take().expect("stderr was piped");
     let (stderr_tx, stderr_rx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
@@ -625,27 +885,48 @@ fn run_sox_child(
                     let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
                     acc.push_str(&chunk);
                     partial.push_str(&chunk);
-                    if let Some(pct) = progress(&partial) {
+                    if let Some(pct) = progress.read(&partial) {
                         PROGRESS.store(pct, Ordering::Relaxed);
                     }
-                    // Keep only the tail: SoX overwrites progress with \r,
-                    // so only the last few KB are needed for parsing.
+                    // Keep only the tail: the status line repaints in place
+                    // with \r, so only the last few KB are needed to read it.
                     if partial.len() > 16384 {
-                        partial = partial[partial.len().saturating_sub(8192)..].to_string();
+                        let mut cut = partial.len() - 8192;
+                        while !partial.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        partial.drain(..cut);
                     }
                 }
                 Err(_) => break,
             }
         }
-        let _ = stderr_tx.send(collapse_cr_lines(&acc));
+        let text = match tool {
+            Tool::Sox => clean_sox_stderr(&acc),
+            Tool::Ldc => collapse_cr_lines(&acc),
+        };
+        let _ = stderr_tx.send(text);
     });
 
-    // Poll try_wait (non-blocking) so a cancel request can kill sox without
-    // waiting for the whole (potentially long) cut to finish. Checked every
-    // 50 ms — low overhead, sub-100ms cancel latency.
+    // Poll try_wait (non-blocking) so a cancel request can kill the child
+    // without waiting for the whole (potentially long) cut to finish. Checked
+    // every 50 ms — low overhead, sub-100ms cancel latency.
     let status = loop {
-        if let Some(s) = child.try_wait().unwrap_or(None) {
-            break s;
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {}
+            Err(e) => {
+                // The OS no longer lets us ask about the child: stop it and
+                // fail the cut instead of polling forever.
+                let _ = child.kill();
+                let _ = child.wait();
+                idle();
+                return Err(ChopResult {
+                    ok: false,
+                    exit_code: -1,
+                    stderr: format!("lost track of the {} process: {e}", tool.name()),
+                });
+            }
         }
         if cancel.requested() {
             let _ = child.kill();
@@ -655,20 +936,20 @@ fn run_sox_child(
             let stderr = stderr_rx
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap_or_default();
-            PROGRESS.store(101, Ordering::Relaxed); // back to idle
+            idle();
             cancel.consume(); // consume the flag
             return Err(ChopResult {
                 ok: false,
                 exit_code: -1,
                 // ALWAYS name the cancel (the GUI's batch worker and the
-                // tests classify on the word): a killed sox may have a -S
-                // progress dump buffered (observed on macOS — it replaced
-                // the message entirely), so keep that only as a diagnostic
-                // tail after the classification line.
+                // tests classify on the word): a killed child may have left
+                // output buffered (observed on macOS — it replaced the
+                // message entirely), so keep that only as a diagnostic tail
+                // after the classification line.
                 stderr: if stderr.trim().is_empty() {
                     "cancelled by user".to_string()
                 } else {
-                    format!("cancelled by user — sox stderr tail:\n{stderr}")
+                    format!("cancelled by user — {} said:\n{stderr}", tool.name())
                 },
             });
         }
@@ -680,84 +961,153 @@ fn run_sox_child(
     let stderr = stderr_rx
         .recv_timeout(std::time::Duration::from_secs(5))
         .unwrap_or_default();
-    PROGRESS.store(101, Ordering::Relaxed); // back to idle
+    idle();
 
-    // A failed feed means the audio stream was cut short: fail the cut even
-    // though sox itself exited cleanly on the (early) EOF.
-    if let Some(slot) = feed_err {
-        if let Ok(mut s) = slot.lock() {
-            if let Some(e) = s.take() {
-                return Err(ChopResult { ok: false, exit_code: -1, stderr: e });
+    let feed_error = feed_err.and_then(|slot| slot.lock().ok().and_then(|mut s| s.take()));
+    Ok((status, stderr, feed_error))
+}
+
+/// Open a true 12-bit FLAC source for decoding from the frame that holds
+/// `start_samples`. Returns the claxon reader and the index of the first
+/// sample it will yield (always <= `start_samples`, less than one block
+/// before it).
+///
+/// claxon cannot seek, so a cut used to decode the capture from sample 0 — a
+/// snippet an hour into a 40 MSPS tape decoded 144 billion samples to throw
+/// them away. [`crate::flacseek`] finds the frame from the file itself. If
+/// the frame lookup fails for any reason the old whole-file decode still
+/// works, just slowly.
+#[cfg(not(feature = "static-sox"))]
+fn open_12bit_source(
+    in_path: &str,
+    start_samples: u64,
+) -> Result<(claxon::FlacReader<Box<dyn std::io::Read + Send>>, u64), String> {
+    if start_samples > 0 {
+        if let Ok((stream, loc, _)) = crate::flacseek::stream_from(Path::new(in_path), start_samples) {
+            let boxed: Box<dyn std::io::Read + Send> = Box::new(stream);
+            if let Ok(reader) = claxon::FlacReader::new(boxed) {
+                return Ok((reader, loc.first_sample));
             }
         }
     }
-    Ok((status, stderr))
+    let file = std::fs::File::open(in_path)
+        .map_err(|e| format!("12-bit FLAC source is unreadable: {e}"))?;
+    let boxed: Box<dyn std::io::Read + Send> = Box::new(file);
+    let reader = claxon::FlacReader::new(boxed)
+        .map_err(|e| format!("12-bit FLAC source is unreadable: {e}"))?;
+    Ok((reader, 0))
 }
+
+/// Decode a true 12-bit FLAC into `sink` as raw s16 little-endian, every
+/// sample left-justified ×16 — byte-for-byte what SoX would have read from
+/// the equivalent 16-bit FLAC. Works for any channel count (claxon yields
+/// interleaved samples). Stops as soon as the reader closes the pipe (see
+/// [`feed_write`]). Returns the number of samples written.
 #[cfg(not(feature = "static-sox"))]
-/// Build the stdin feeder for a true 12-bit FLAC source: streams the decoded
-/// samples (claxon), left-justified ×16 into 16-bit little-endian — byte-for-
-/// byte what SoX would have read from the equivalent 16-bit FLAC. Works for
-/// any channel count (claxon yields interleaved samples).
-fn make_12bit_s16_feed(
-    in_path: &str,
-) -> Result<Box<dyn FnMut(&mut std::process::ChildStdin) -> Result<(), String> + Send>, String> {
-    // The reader is opened inside the closure (which runs on the stdin writer
-    // thread) so its borrow lives with the closure, not this function.
-    let in_path = in_path.to_string();
-    Ok(Box::new(move |stdin: &mut std::process::ChildStdin| {
-        use std::io::Write;
-        let mut reader = claxon::FlacReader::open(&in_path)
-            .map_err(|e| format!("12-bit FLAC source is unreadable: {e}"))?;
-        let mut samples = reader.samples();
-        let mut buf: Vec<u8> = Vec::with_capacity(8192);
-        // Write one batch. A BrokenPipe (sox stopped reading) is a benign
-        // end-of-feed, not a truncation: sox closes stdin once it has the
-        // full trim window, so on a partial cut of a large capture the
-        // feeder legitimately still holds megabytes of audio sox will never
-        // need. The child's exit status + the output validation decide the
-        // outcome; a genuine mid-stream decode failure still returns a hard
-        // error below.
-        let write_batch = |stdin: &mut std::process::ChildStdin,
-                           buf: &Vec<u8>|
-         -> Result<(), String> {
-            match stdin.write_all(buf) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-                Err(e) => Err(format!("12-bit source: sox stdin write failed: {e}")),
-            }
-        };
-        loop {
-            buf.clear();
-            let mut eof = false;
-            for _ in 0..4096 {
-                match samples.next() {
-                    Some(Ok(v)) => {
-                        if !(-2048..=2047).contains(&v) {
-                            return Err(format!("12-bit source sample {v} outside [-2048, 2047]"));
-                        }
-                        // Left-justify the 12-bit value into the 16-bit
-                        // container (the exact inverse of the >>4 re-encode).
-                        buf.extend_from_slice(&((v * 16) as i16).to_le_bytes());
+fn pump_12bit_s16<R: std::io::Read>(
+    reader: &mut claxon::FlacReader<R>,
+    sink: &mut impl std::io::Write,
+) -> Result<u64, String> {
+    let mut samples = reader.samples();
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    let mut fed: u64 = 0;
+    loop {
+        buf.clear();
+        let mut eof = false;
+        for _ in 0..4096 {
+            match samples.next() {
+                Some(Ok(v)) => {
+                    if !(-2048..=2047).contains(&v) {
+                        return Err(format!("12-bit source sample {v} outside [-2048, 2047]"));
                     }
-                    Some(Err(e)) => return Err(format!("12-bit FLAC source decode failed: {e}")),
-                    None => {
-                        eof = true;
-                        break;
-                    }
+                    // Left-justify the 12-bit value into the 16-bit
+                    // container (the exact inverse of the >>4 re-encode).
+                    buf.extend_from_slice(&((v * 16) as i16).to_le_bytes());
+                }
+                Some(Err(e)) => return Err(format!("12-bit FLAC source decode failed: {e}")),
+                None => {
+                    eof = true;
+                    break;
                 }
             }
-            if !buf.is_empty() {
-                write_batch(stdin, &buf)?;
-            }
-            if eof {
-                // End of stream: the partial batch was flushed above BEFORE
-                // the EOF, so the final partial FLAC frame's samples are not
-                // dropped (a full-length cut would otherwise come up short by
-                // up to BLOCK_SIZE-1 samples).
-                return Ok(());
-            }
         }
-    }))
+        // The partial batch is written BEFORE the end of the stream is
+        // honoured, so the final partial FLAC frame's samples are not dropped
+        // (a full-length cut would otherwise come up short by up to
+        // BLOCK_SIZE-1 samples).
+        if !buf.is_empty() {
+            if !feed_write(sink, &buf, "12-bit source")? {
+                return Ok(fed); // SoX has the window: stop decoding
+            }
+            fed += (buf.len() / 2) as u64;
+        }
+        if eof {
+            return Ok(fed);
+        }
+    }
+}
+
+#[cfg(not(feature = "static-sox"))]
+/// Build the stdin feeder for a true 12-bit FLAC source (see
+/// [`pump_12bit_s16`]). The stream starts at the frame holding
+/// `start_samples`; the returned index of its first sample is what the
+/// caller subtracts from the cut start for SoX's `trim`.
+fn make_12bit_s16_feed(in_path: &str, start_samples: u64) -> Result<(Feed, u64), String> {
+    let (mut reader, first_sample) = open_12bit_source(in_path, start_samples)?;
+    Ok((
+        Box::new(move |stdin: &mut std::process::ChildStdin| {
+            pump_12bit_s16(&mut reader, stdin).map(|_| ())
+        }),
+        first_sample,
+    ))
+}
+
+/// Copy `src` into `sink` until the end of the stream or until the reader
+/// closes the pipe (see [`feed_write`]). Returns the number of bytes written.
+#[cfg(not(feature = "static-sox"))]
+fn pump_bytes(
+    src: &mut impl std::io::Read,
+    sink: &mut impl std::io::Write,
+    what: &str,
+) -> Result<u64, String> {
+    let mut buf = vec![0u8; 1 << 20];
+    let mut fed: u64 = 0;
+    loop {
+        let n = match src.read(&mut buf) {
+            Ok(0) => return Ok(fed),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("{what}: read failed: {e}")),
+        };
+        if !feed_write(sink, &buf[..n], what)? {
+            return Ok(fed);
+        }
+        fed += n as u64;
+    }
+}
+
+#[cfg(not(feature = "static-sox"))]
+/// Build the stdin feeder for a FLAC whose STREAMINFO total stops short of
+/// the cut: the file's own frames from the one holding `start_samples` on,
+/// behind a synthesized header whose total reads "unknown"
+/// ([`crate::flacseek::stream_from`]). Nothing is decoded or re-encoded here
+/// — SoX reads the very same frames it would have read from the file, minus
+/// the header field that stopped it. Returns the index of the first sample
+/// in the stream (the caller subtracts it from the cut start).
+///
+/// Why SoX cannot simply read the file: libFLAC refuses to seek past the
+/// declared total, and SoX turns that into end-of-file. A capture longer than
+/// 2^36 samples (57 min at 20 MSPS, 28.6 min at 40 MSPS) stores a WRAPPED
+/// total, so everything past the wrap point was uncuttable — a cut starting
+/// there wrote a header-only file, a cut straddling it came up short.
+fn make_flac_stream_feed(in_path: &str, start_samples: u64) -> Result<(Feed, u64), String> {
+    let (mut stream, loc, _) = crate::flacseek::stream_from(Path::new(in_path), start_samples)?;
+    Ok((
+        Box::new(move |stdin: &mut std::process::ChildStdin| {
+            pump_bytes(&mut stream, stdin, "FLAC stream").map(|_| ())
+        }),
+        loc.first_sample,
+    ))
 }
 
 #[cfg(not(feature = "static-sox"))]
@@ -774,26 +1124,58 @@ struct LdsFeedPlan {
     samples: u64,
 }
 
+/// Unpack packed-`.lds` groups from `src` into `sink` as s16 LE (the
+/// ld-lds-converter `(value - 512) * 64` scaling) until `target` samples
+/// have been written or the reader closes the pipe (see [`feed_write`]).
+/// Returns the number of samples written.
+#[cfg(not(feature = "static-sox"))]
+fn pump_lds_s16(
+    src: &mut impl std::io::Read,
+    sink: &mut impl std::io::Write,
+    target: u64,
+) -> Result<u64, String> {
+    const BATCH: usize = 8 * 1024 * 1024;
+    let mut group = [0u8; 5];
+    let mut batch: Vec<u8> = Vec::with_capacity(BATCH);
+    let mut queued: u64 = 0; // samples unpacked so far (incl. the skip)
+    let mut fed: u64 = 0; // samples actually written
+    'outer: while queued < target {
+        crate::lds::read_exact_group(src, &mut group)?;
+        for s in crate::lds::unpack_group(&group) {
+            if queued >= target {
+                break 'outer; // the full window has been unpacked
+            }
+            batch.extend_from_slice(&s.to_le_bytes());
+            queued += 1;
+        }
+        if batch.len() >= BATCH {
+            if !feed_write(sink, &batch, "packed .lds")? {
+                return Ok(fed); // SoX stopped reading: stop unpacking
+            }
+            fed = queued;
+            batch.clear();
+        }
+    }
+    // The final partial batch is written BEFORE returning (a full-window cut
+    // must not come up short).
+    if !batch.is_empty() && feed_write(sink, &batch, "packed .lds")? {
+        fed = queued;
+    }
+    Ok(fed)
+}
+
 #[cfg(not(feature = "static-sox"))]
 /// Build the packed-`.lds` stdin feeder: unpacks ONLY the packing groups
-/// covering the cut window straight into SoX's stdin as s16 LE (the
-/// ld-lds-converter `(value - 512) * 64` scaling) instead of materializing
-/// the whole unpacked window as a temp s16 on disk — a whole-file conversion
-/// of a 352 GB `.lds` streams through the pipe (~704 GB) without ever needing
-/// window-sized free space, and reads the source exactly once. SoX reads the
-/// trimmed window and closes the pipe — a BrokenPipe write is the benign
-/// end-of-feed (same contract as [`make_12bit_s16_feed`]).
+/// covering the cut window straight into SoX's stdin as s16 LE instead of
+/// materializing the whole unpacked window as a temp s16 on disk — a
+/// whole-file conversion of a 352 GB `.lds` streams through the pipe
+/// (~704 GB) without ever needing window-sized free space, and reads the
+/// source exactly once.
 fn make_lds_s16_feed(
     in_path: &str,
     start_samples: u64,
     length_samples: u64,
-) -> Result<
-    (
-        Box<dyn FnMut(&mut std::process::ChildStdin) -> Result<(), String> + Send>,
-        LdsFeedPlan,
-    ),
-    String,
-> {
+) -> Result<(Feed, LdsFeedPlan), String> {
     let file_size = std::fs::metadata(in_path)
         .map_err(|e| format!("stat failed: {e}"))?
         .len();
@@ -818,50 +1200,16 @@ fn make_lds_s16_feed(
     let target = need.min(available); // total samples the stream will yield
 
     let in_path = in_path.to_string();
-    const BATCH: usize = 8 * 1024 * 1024;
     Ok((
         Box::new(move |stdin: &mut std::process::ChildStdin| {
-            use std::io::{BufReader, Seek, SeekFrom, Write};
-            // One batch write: BrokenPipe = SoX has the window (it stops
-            // reading once the trim is satisfied) — the benign end-of-feed,
-            // not a truncation.
-            fn write_batch(stdin: &mut std::process::ChildStdin, buf: &[u8]) -> Result<(), String> {
-                match stdin.write_all(buf) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-                    Err(e) => Err(format!("packed .lds: sox stdin write failed: {e}")),
-                }
-            }
+            use std::io::{BufReader, Seek, SeekFrom};
             let mut src = std::fs::File::open(&in_path)
                 .map_err(|e| format!("open failed: {e}"))?;
             src.seek(SeekFrom::Start(first_group * crate::lds::GROUP_BYTES))
                 .map_err(|e| format!("seek failed: {e}"))?;
             // Buffered group reads: no per-5-byte syscall storms on huge files.
-            let mut src = BufReader::with_capacity(BATCH, src);
-            let mut group = [0u8; 5];
-            let mut batch: Vec<u8> = Vec::with_capacity(BATCH);
-            let mut written: u64 = 0; // samples fed (incl. the skip)
-            'outer: while written < target {
-                crate::lds::read_exact_group(&mut src, &mut group)?;
-                let unpacked = crate::lds::unpack_group(&group);
-                for s in unpacked {
-                    if written >= target {
-                        break 'outer; // the full window has been fed
-                    }
-                    batch.extend_from_slice(&s.to_le_bytes());
-                    written += 1;
-                }
-                if batch.len() >= BATCH {
-                    write_batch(stdin, &batch)?;
-                    batch.clear();
-                }
-            }
-            if !batch.is_empty() {
-                // The final partial batch flushes BEFORE returning (a
-                // full-window cut must not come up short).
-                write_batch(stdin, &batch)?;
-            }
-            Ok(())
+            let mut src = BufReader::with_capacity(8 << 20, src);
+            pump_lds_s16(&mut src, stdin, target).map(|_| ())
         }),
         LdsFeedPlan { first_sample, skip, samples: target },
     ))
@@ -903,19 +1251,12 @@ fn chop_native_input_ex(
     length_samples: u64,
     opts: ChopOptions,
     cancel: Cancel<'_>,
-    ext_feed: Option<
-        (
-            Vec<String>,
-            Box<dyn FnMut(&mut std::process::ChildStdin) -> Result<(), String> + Send>,
-        ),
-    >,
+    ext_feed: Option<(Vec<String>, Feed)>,
     // Caller-authored comments for the output, threaded to the post-cut
     // tag rewrite (the GUI's pre-conversion metadata rows).
     extra_comments: &[String],
 ) -> ChopResult {
-    let start = format!("{}s", start_samples);
     let len = format!("{}s", length_samples);
-    let sox_program = shelldet::resolve().unwrap_or_else(|| PathBuf::from("sox"));
     // 6-bit is emulated on a 6-bit grid in an 8-bit FLAC container via a
     // pure bit-shift requantization (no dither — MISRC-style capture math).
     // SoX has no mid-chain quantizer, so this needs two passes: pass 1
@@ -933,7 +1274,17 @@ fn chop_native_input_ex(
         Ok(f) => f,
         Err(e) => return ChopResult { ok: false, exit_code: -1, stderr: e },
     };
-    let si_note = maybe_repair_streaminfo(in_fmt, in_path);
+    // ONE header-only probe of a FLAC input serves every decision below (the
+    // STREAMINFO repair, the 12-bit routing, whether SoX can reach the cut,
+    // the progress scale). This used to be three full probes per cut — and a
+    // full probe of an unfinalized capture read the whole file each time.
+    let flac = if ext_feed.is_none() {
+        flac_header_probe(in_fmt, in_path)
+    } else {
+        None
+    };
+    let (si_note, repaired) = maybe_repair_streaminfo(flac.as_ref(), in_path);
+    let twelve_bit_source = twelve_bit_flac_source(flac.as_ref());
 
     // Pure-Rust path for plain trims of true 12-bit FLAC sources: with no
     // conversion requested, `output_bits: None` means "keep source precision"
@@ -942,7 +1293,7 @@ fn chop_native_input_ex(
     // construction. Anything else (bit-depth/rate conversion) goes through the
     // SoX stdin-feed path below, which handles all conversions from the ×16
     // s16 stream.
-    if let Some((_rate, _ch)) = twelve_bit_flac_source(in_fmt, in_path) {
+    if twelve_bit_source.is_some() {
         if opts.output_bits.is_none() && opts.output_rate_hz.is_none() {
             let mut r = chop_12bit_source_pure(
                 in_path,
@@ -1048,7 +1399,7 @@ fn chop_native_input_ex(
                     ) {
                         Ok(mut res) => {
                             if res.ok {
-                                if let Err(msg) = validate_cut_output(out_path, &res.stderr) {
+                                if let Err(msg) = validate_cut_output(out_path, &res.stderr, false) {
                                     res.ok = false;
                                     res.exit_code = -1;
                                     res.stderr = msg;
@@ -1100,31 +1451,145 @@ fn chop_native_input_ex(
             }
         }
     }
-    let (in_args, sox_input, stdin_feed) = match ext_feed {
+    // The header total SoX will see for a FLAC it reads from the file: the
+    // real count when the repair just patched it, else whatever STREAMINFO
+    // declares (0 = unknown).
+    let header_total = flac.as_ref().map_or(0, |p| {
+        if repaired {
+            p.total_samples
+        } else {
+            p.declared_total_samples
+        }
+    });
+    // Where the stream handed to SoX starts, in source samples: 0 for a file
+    // SoX reads itself; the first sample of the located frame for a feed.
+    let mut stream_first: u64 = 0;
+    let mut reach_note = String::new();
+    // SoX is reading a FLAC source through a pipe (the 12-bit decode or the
+    // frame stream): it cannot know the input length, which changes how a
+    // window that runs past the end shows up (see `validate_cut_output`).
+    let mut fed_from_flac = twelve_bit_source.is_some();
+    let (in_args, sox_input, stdin_feed): (Vec<String>, String, Option<Feed>) = match ext_feed {
         // A caller-provided stdin stream (the packed-.lds path): the input is
         // stdin ("-") with the caller's raw-s16 input args.
         Some((args, feed)) => (args, "-".to_string(), Some(feed)),
-        None => match twelve_bit_flac_source(in_fmt, in_path) {
-            Some((rate, ch)) => match make_12bit_s16_feed(in_path) {
-                Ok(feed) => (
-                    vec![
-                        "-t".to_string(),
-                        "s16".to_string(),
-                        "-r".to_string(),
-                        rate.to_string(),
-                        "-c".to_string(),
-                        ch.to_string(),
-                    ],
-                    "-".to_string(),
-                    Some(feed),
-                ),
+        None => match twelve_bit_source {
+            Some((rate, ch)) => match make_12bit_s16_feed(in_path, start_samples) {
+                Ok((feed, first)) => {
+                    stream_first = first;
+                    (
+                        vec![
+                            "-t".to_string(),
+                            "s16".to_string(),
+                            "-r".to_string(),
+                            rate.to_string(),
+                            "-c".to_string(),
+                            ch.to_string(),
+                        ],
+                        "-".to_string(),
+                        Some(feed),
+                    )
+                }
                 Err(e) => return ChopResult { ok: false, exit_code: -1, stderr: e },
             },
+            // A FLAC that SoX cannot be trusted to seek in by its header:
+            //  - the STREAMINFO total stops short of this cut (a 36-bit wrap
+            //    on a long capture, or a mis-declared header the repair could
+            //    not patch — e.g. a read-only source): libFLAC refuses to
+            //    seek past the declared total and SoX reads that as the end
+            //    of the audio;
+            //  - the total is 0 (an unfinalized capture) and the cut does not
+            //    start at 0: libFLAC then guesses where the stream ends, and
+            //    when the last frame was cut off mid-write — the normal state
+            //    of a capture that was killed — its first probe lands on that
+            //    broken frame and the seek fails outright, for EVERY start.
+            // Hand SoX the frames from the cut on over stdin instead, behind
+            // a header that makes no claim about the length. The frames are
+            // found by [`crate::flacseek`], which needs neither.
+            None if flac.is_some() && {
+                let short = header_total != 0
+                    && start_samples.saturating_add(length_samples) > header_total;
+                let unfinalized = header_total == 0 && start_samples > 0;
+                short || unfinalized
+            } =>
+            {
+                match make_flac_stream_feed(in_path, start_samples) {
+                    Ok((feed, first)) => {
+                        stream_first = first;
+                        fed_from_flac = true;
+                        reach_note = if header_total != 0 {
+                            format!(
+                                "note: the FLAC header declares {header_total} samples, short of this cut (the 36-bit total field overflows on long captures) — cut streamed from the frame at sample {first}"
+                            )
+                        } else {
+                            format!(
+                                "note: the FLAC header declares no length (an unfinalized capture) — cut streamed from the frame at sample {first}"
+                            )
+                        };
+                        (
+                            vec!["-t".to_string(), "flac".to_string()],
+                            "-".to_string(),
+                            Some(feed),
+                        )
+                    }
+                    // The header total rules the direct read out: say so.
+                    Err(e) if header_total != 0 => {
+                        return ChopResult {
+                            ok: false,
+                            exit_code: -1,
+                            stderr: format!(
+                                "the cut reaches past the {header_total} samples the FLAC header declares, and the frames could not be located directly: {e}"
+                            ),
+                        }
+                    }
+                    // Unknown total: SoX's own seek may still manage.
+                    Err(_) => match sox_input_args(in_fmt, in_path, &opts) {
+                        Ok(a) => (a, in_path.to_string(), None),
+                        Err(e) => return ChopResult { ok: false, exit_code: -1, stderr: e },
+                    },
+                }
+            }
             None => match sox_input_args(in_fmt, in_path, &opts) {
                 Ok(a) => (a, in_path.to_string(), None),
                 Err(e) => return ChopResult { ok: false, exit_code: -1, stderr: e },
             },
         },
+    };
+    let start = format!("{}s", start_samples - stream_first);
+
+    // The samples this cut will write, for the progress bar: the cut length,
+    // scaled by the rate change when one is requested (the stream rate SoX
+    // reads is the `-r` pin of a raw/stdin input, else the file's header rate).
+    let expected_out = {
+        let in_rate = in_args
+            .iter()
+            .position(|a| a == "-r")
+            .and_then(|i| in_args.get(i + 1))
+            .and_then(|v| v.parse::<f64>().ok())
+            .or_else(|| flac.as_ref().map(|p| p.header_sample_rate as f64))
+            .or_else(|| {
+                (in_fmt == InputFormat::Wav)
+                    .then(|| probe::probe_headers(Path::new(in_path)))
+                    .filter(|p| p.ok)
+                    .map(|p| p.header_sample_rate as f64)
+            })
+            .filter(|r| *r > 0.0);
+        match (opts.output_rate_hz.filter(|r| *r > 0), in_rate) {
+            (Some(out_rate), Some(in_rate)) => {
+                (length_samples as f64 * (out_rate as f64 / in_rate)).round() as u64
+            }
+            _ => length_samples,
+        }
+    };
+    // Only the single (Chop tab / CLI) cut drives the global progress value.
+    let progress = if matches!(cancel, Cancel::Global) {
+        Progress::SoxOut { expected: expected_out }
+    } else {
+        Progress::Silent
+    };
+    let sox_program = match shelldet::resolve() {
+        Ok(p) => p,
+        Err(e) => return ChopResult { ok: false, exit_code: -1, stderr: e },
     };
 
     let six_bit = matches!(opts.output_bits, Some(6));
@@ -1156,8 +1621,9 @@ fn chop_native_input_ex(
     let mut cmd = Command::new(&sox_program);
     // Global -D: no automatic dithering anywhere (dither noise is
     // incompressible and hurts both SNR and FLAC compression efficiency).
-    // Global -S: show progress — SoX writes "in:X% overall:X%" to stderr,
-    // which the stderr reader thread parses into the PROGRESS atomic.
+    // Global -S: show progress — SoX repaints an "In:… Out:<samples> …"
+    // status line on stderr; the stderr reader thread turns its Out: count
+    // into the PROGRESS atomic (and strips the -S chatter from the notes).
     cmd.arg("-D");
     cmd.arg("-S");
     // Input options (filetype/rate/channels) must precede the input path.
@@ -1200,41 +1666,65 @@ fn chop_native_input_ex(
         cmd.arg("vol").arg("0.25");
     }
 
-    let (status, stderr) = match run_sox_child(cmd, stdin_feed, cancel, parse_sox_overall_progress) {
-        Ok(v) => v,
-        Err(cancelled) => {
-            // Clean up the partial pass-1 temp file on failure/cancel.
-            if let Some(tmp) = &tmp_path {
-                let _ = std::fs::remove_file(&tmp);
+    let (status, stderr, feed_error) =
+        match run_child(cmd, Tool::Sox, stdin_feed, cancel, progress) {
+            Ok(v) => v,
+            Err(cancelled) => {
+                // Clean up the partial pass-1 temp file on failure/cancel.
+                if let Some(tmp) = &tmp_path {
+                    let _ = std::fs::remove_file(tmp);
+                }
+                return cancelled;
             }
-            return cancelled;
-        }
-    };
+        };
     let code = status.code().unwrap_or(-1);
     let mut r = ChopResult {
         ok: status.success(),
         exit_code: code,
         stderr,
     };
+    // The feeder reported an error. For a FLAC source that is decided by
+    // what SoX got, not by the feeder: it reads ahead of SoX, so on a capture
+    // that was interrupted mid-frame it runs into the broken last frame
+    // AFTER it has delivered a window that ends on the last complete one —
+    // and whether SoX had already closed the pipe by then was a race. A
+    // window SoX could not complete is caught by the output validation below
+    // (strict for piped FLAC), which then carries this error as the reason.
+    // Any other feed (packed .lds: a read error mid-window) fails the cut
+    // outright, as before.
+    let mut feed_trouble = String::new();
+    if let Some(e) = feed_error {
+        if fed_from_flac {
+            feed_trouble = e;
+        } else {
+            if let Some(tmp) = &tmp_path {
+                let _ = std::fs::remove_file(tmp);
+            }
+            return ChopResult { ok: false, exit_code: -1, stderr: e };
+        }
+    }
 
     // Pass 2 (6-bit only): rescale x4 back to full container scale. Lossless
     // on integer samples (every value is already a multiple of 4 after pass 1).
     if r.ok && six_bit {
         let mut cmd2 = Command::new(&sox_program);
         cmd2.arg("-D");
-        cmd2.arg("-S");
         cmd2.arg(tmp_path.as_ref().unwrap());
         cmd2.arg("-b").arg("8");
         cmd2.arg(out_path);
         cmd2.arg("vol").arg("4");
-        match run_sox_child(cmd2, None, cancel, parse_sox_overall_progress) {
-            Ok((st, _se)) => {
+        // Pass 2 reports no progress: the bar already ran over the cut in
+        // pass 1, and this pass only rescales the finished window.
+        match run_child(cmd2, Tool::Sox, None, cancel, Progress::Silent) {
+            Ok((st, se, _)) => {
                 if !st.success() {
                     r.ok = false;
                     r.exit_code = st.code().unwrap_or(-1);
-                    if r.stderr.is_empty() {
-                        r.stderr = format!("6-bit rescale pass failed (exit {})", r.exit_code);
-                    }
+                    r.stderr = if se.trim().is_empty() {
+                        format!("6-bit rescale pass failed (sox exit {})", r.exit_code)
+                    } else {
+                        format!("6-bit rescale pass failed: {se}")
+                    };
                 }
             }
             Err(cr) => {
@@ -1258,18 +1748,31 @@ fn chop_native_input_ex(
     }
 
     if r.ok {
-        if let Err(msg) = validate_cut_output(out_path, &r.stderr) {
+        if let Err(msg) = validate_cut_output(out_path, &r.stderr, fed_from_flac) {
             r.ok = false;
             r.exit_code = -1;
-            r.stderr = msg;
+            r.stderr = if feed_trouble.is_empty() {
+                msg
+            } else {
+                // Why the audio ended: the source itself broke off there.
+                format!("{msg}\nThe source could not be read further: {feed_trouble}")
+            };
         }
-    }
-    if !si_note.is_empty() {
+    } else if !feed_trouble.is_empty() {
         r.stderr = if r.stderr.is_empty() {
-            si_note
+            feed_trouble
         } else {
-            format!("{si_note}\n{}", r.stderr)
+            format!("{feed_trouble}\n{}", r.stderr)
         };
+    }
+    for note in [reach_note, si_note] {
+        if !note.is_empty() {
+            r.stderr = if r.stderr.is_empty() {
+                note
+            } else {
+                format!("{note}\n{}", r.stderr)
+            };
+        }
     }
     // The GPU raw path declined mid-flight (Auto): say why the SoX path ran.
     if !gpu_fallback_note.is_empty() {
@@ -1327,7 +1830,6 @@ fn pack_raw8_to_lds(in_path: &Path, fmt: InputFormat, out_lds: &Path) -> Result<
     let mut carry: Vec<u8> = Vec::new();
     let mut buf = vec![0u8; 1 << 16];
     let mut s16 = [0i16; 4];
-    let mut group = [0u8; 5];
     loop {
         let n = src.read(&mut buf).map_err(|e| format!("read failed: {e}"))?;
         if n == 0 {
@@ -1340,7 +1842,7 @@ fn pack_raw8_to_lds(in_path: &Path, fmt: InputFormat, out_lds: &Path) -> Result<
             for j in 0..4 {
                 s16[j] = scale(carry[i + j]);
             }
-            group = crate::lds::pack_group(&s16);
+            let group = crate::lds::pack_group(&s16);
             out.write_all(&group)
                 .map_err(|e| format!("write failed: {e}"))?;
             i += 4;
@@ -1360,9 +1862,18 @@ fn pack_raw8_to_lds(in_path: &Path, fmt: InputFormat, out_lds: &Path) -> Result<
 }
 
 #[cfg(not(feature = "static-sox"))]
-/// True if a bundled or PATH `sox` executable responds to `--version`.
+/// True if a usable `sox` (one that starts and handles FLAC) is bundled
+/// beside the app or on PATH.
 pub fn sox_available() -> bool {
-    shelldet::resolve().is_some()
+    shelldet::resolve().is_ok()
+}
+
+#[cfg(not(feature = "static-sox"))]
+/// Why SoX cannot be used, as a message for the user — `None` when it can.
+/// Distinguishes "not installed" from "installed without FLAC support" (see
+/// `shelldet::has_flac`), which need different fixes.
+pub fn sox_problem() -> Option<String> {
+    shelldet::resolve().err()
 }
 
 #[cfg(not(feature = "static-sox"))]
@@ -1371,9 +1882,8 @@ pub fn sox_available() -> bool {
 /// [`crate::enc12`] at the source's header rate. Sample-exact by
 /// construction (the encoder's only transform is the identity).
 ///
-/// Runs to completion once started (no mid-decode cancellation hook — the
-/// pre-start CANCEL check is honoured, matching the static-sox backend's
-/// semantics). Mono only ([`crate::enc12`] is a mono encoder; multichannel
+/// Cancellable mid-decode (the flag is polled as samples flow; the caller
+/// removes the partial output). Mono only ([`crate::enc12`] is a mono encoder; multichannel
 /// 12-bit sources with conversions use the SoX path, and without conversions
 /// they error here with the explanation).
 fn chop_12bit_source_pure(
@@ -1386,15 +1896,17 @@ fn chop_12bit_source_pure(
     // Caller-authored comments for the output (threaded to the tag rewrite).
     extra_comments: &[String],
 ) -> ChopResult {
-    use claxon::FlacReader;
-
     let fail = |stderr: String| ChopResult { ok: false, exit_code: -1, stderr };
     if cancel.requested() {
+        cancel.consume();
         return fail("cancelled by user".into());
     }
-    let mut reader = match FlacReader::open(in_path) {
-        Ok(r) => r,
-        Err(e) => return fail(format!("12-bit source is unreadable: {e}")),
+    // Decoding starts at the frame holding the cut start, not at sample 0
+    // (see `open_12bit_source`): `first` is the index of the first sample the
+    // reader yields, at most one block before the cut.
+    let (mut reader, first) = match open_12bit_source(in_path, start_samples) {
+        Ok(v) => v,
+        Err(e) => return fail(e),
     };
     let si = reader.streaminfo();
     if si.channels != 1 {
@@ -1403,17 +1915,22 @@ fn chop_12bit_source_pure(
             si.channels
         ));
     }
-    let start = match usize::try_from(start_samples) {
+    let skip = match usize::try_from(start_samples - first) {
         Ok(s) => s,
         Err(_) => return fail(format!("cut start {start_samples} out of range")),
     };
     let mut decoded: u64 = 0;
     let samples = reader
         .samples()
-        .skip(start)
+        .skip(skip)
         .take(usize::try_from(length_samples).unwrap_or(usize::MAX))
         .map(|s| {
+            // A long keep-precision cut is minutes of decoding: poll the
+            // cancel flag as it goes (every 64k samples — free).
             decoded += 1;
+            if decoded & 0xFFFF == 0 && cancel.requested() {
+                return Err("cancelled by user".to_string());
+            }
             match s {
                 Ok(v) if (-2048..=2047).contains(&v) => Ok(v as i16),
                 Ok(v) => Err(format!("12-bit source sample {v} outside [-2048, 2047]")),
@@ -1421,11 +1938,14 @@ fn chop_12bit_source_pure(
             }
         });
     if let Err(e) = crate::enc12::encode_12bit_mono(samples, si.sample_rate, length_samples, Path::new(out_path)) {
+        if e.contains("cancelled") {
+            cancel.consume();
+        }
         return fail(e);
     }
-    // `decoded` was counted in the iterator; a start past the real end of the
-    // stream yields fewer samples than requested and the encoder already
-    // rejected the count mismatch, so reaching here means the cut is exact.
+    // A start past the real end of the stream yields fewer samples than
+    // requested and the encoder already rejected the count mismatch, so
+    // reaching here means the cut is exact.
     let mut r = ChopResult { ok: true, exit_code: 0, stderr: String::new() };
     rewrite_tags_after_cut(out_path, is_rf, extra_comments, &mut r);
     r
@@ -1566,7 +2086,7 @@ fn in_hints_for(
             }),
             _ => None,
         },
-        raw => {
+        _ => {
             let real = input_real_rate_hz(in_path, opts)?;
             let stream_rate = if opts.is_rf { real / 1000.0 } else { real };
             let (bits, encoding) = match fmt {
@@ -1812,14 +2332,15 @@ fn chop_native_input(
     // libSoX cannot read true 12-bit FLAC either (same non-byte-aligned
     // precision check as the CLI) — reject with the explanation instead of a
     // bare "sox_open_read failed".
-    if twelve_bit_flac_source(in_fmt, in_path).is_some() {
+    let flac = flac_header_probe(in_fmt, in_path);
+    if twelve_bit_flac_source(flac.as_ref()).is_some() {
         return ChopResult {
             ok: false,
             exit_code: -1,
             stderr: "the input is a true 12-bit FLAC, which libSoX cannot read (non-byte-aligned bit depth); use a build that shells out to the sox CLI".into(),
         };
     }
-    let si_note = maybe_repair_streaminfo(in_fmt, in_path);
+    let (si_note, _repaired) = maybe_repair_streaminfo(flac.as_ref(), in_path);
 
     let result: Result<(), String> = (|| {
         let six_bit = matches!(opts.output_bits, Some(6));
@@ -1889,7 +2410,7 @@ fn chop_native_input(
         Err(e) => ChopResult { ok: false, exit_code: -1, stderr: e },
     };
     if r.ok {
-        if let Err(msg) = validate_cut_output(out_path, &r.stderr) {
+        if let Err(msg) = validate_cut_output(out_path, &r.stderr, false) {
             r.ok = false;
             r.exit_code = -1;
             r.stderr = msg;
@@ -1915,6 +2436,12 @@ fn chop_native_input(
 /// SoX is statically linked, so it is always available.
 pub fn sox_available() -> bool {
     true
+}
+
+#[cfg(feature = "static-sox")]
+/// SoX is statically linked: there is never a problem to report.
+pub fn sox_problem() -> Option<String> {
+    None
 }
 
 // ===========================================================================
@@ -2044,7 +2571,7 @@ fn chop_lds_input(
                 match run_ldc_compress(ldc_program, in_path, out_path, cancel) {
                     Ok(mut res) => {
                         if res.ok {
-                            if let Err(msg) = validate_cut_output(out_path, &res.stderr) {
+                            if let Err(msg) = validate_cut_output(out_path, &res.stderr, false) {
                                 res.ok = false;
                                 res.exit_code = -1;
                                 res.stderr = msg;
@@ -2240,18 +2767,120 @@ pub fn chop_with_options_and_cancel(
     opts: ChopOptions,
     cancel_flag: Option<&AtomicI32>,
 ) -> ChopResult {
+    // The output must never be the input. SoX opens (and truncates) its
+    // output before it reads a sample, so "cut the capture onto itself" does
+    // not fail — it destroys the capture: a 56 MB source was left as a 7.8 KB
+    // stub, with exit 1 as the only sign. Same file under another spelling
+    // (a relative path, a symlink, a hard link) counts.
+    if same_file(Path::new(in_path), Path::new(out_path)) {
+        return ChopResult {
+            ok: false,
+            exit_code: -1,
+            stderr: "the output file is the input file itself — writing the cut there would destroy the source capture. Choose a different output name.".to_string(),
+        };
+    }
+    let before = OutputState::of(out_path);
+    let r = chop_dispatch(
+        in_path,
+        out_path,
+        start_samples,
+        length_samples,
+        opts,
+        cancel_flag,
+    );
+    if !r.ok {
+        // A cut that failed or was cancelled leaves nothing behind: whatever
+        // it wrote to the output path is a header-only stub or a truncated
+        // stream, and a later run would otherwise find it, take it for a
+        // finished cut, and skip or number around it.
+        before.discard_if_written(out_path);
+    }
+    r
+}
+
+/// What was at the output path before the cut started — so a failed cut can
+/// remove what IT wrote there without ever touching a file it did not (a cut
+/// refused before SoX starts must leave an existing output exactly as it is).
+struct OutputState {
+    /// (length, modification time) of the pre-existing file, if any.
+    existing: Option<(u64, Option<std::time::SystemTime>)>,
+}
+
+impl OutputState {
+    fn of(out_path: &str) -> Self {
+        Self {
+            existing: std::fs::metadata(out_path)
+                .ok()
+                .map(|m| (m.len(), m.modified().ok())),
+        }
+    }
+
+    /// Remove the output if this cut created or rewrote it.
+    fn discard_if_written(&self, out_path: &str) {
+        let Ok(now) = std::fs::metadata(out_path) else {
+            return; // nothing there
+        };
+        if !now.is_file() {
+            return;
+        }
+        let untouched = match &self.existing {
+            Some((len, modified)) => *len == now.len() && *modified == now.modified().ok(),
+            None => false,
+        };
+        if !untouched {
+            let _ = std::fs::remove_file(out_path);
+        }
+    }
+}
+
+/// True when `a` and `b` name the same existing file — by canonical path
+/// (resolves relative spellings, `..`, symlinks, and on Windows case), and on
+/// Unix also by device + inode (hard links).
+fn same_file(a: &Path, b: &Path) -> bool {
+    // A path that does not exist yet cannot be the (existing) input.
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+            return true;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (&ma, &mb);
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// The cut itself: format dispatch, verification, provenance notes. See
+/// [`chop_with_options_and_cancel`] for the contract around it.
+fn chop_dispatch(
+    in_path: &str,
+    out_path: &str,
+    start_samples: u64,
+    length_samples: u64,
+    opts: ChopOptions,
+    cancel_flag: Option<&AtomicI32>,
+) -> ChopResult {
     let cancel = match cancel_flag {
         Some(f) => Cancel::Job(f),
         None => Cancel::Global,
     };
-    if matches!(cancel, Cancel::Global) {
+    // Only the single (Chop tab / CLI) cut owns the global cancel flag and
+    // the global progress value; parallel batch/sync jobs touch neither.
+    let single = matches!(cancel, Cancel::Global);
+    if single {
         // Clear a stale flag left by a previous single cut. Per-job flags are
         // caller-owned and never touched here.
         CANCEL.store(false, Ordering::Relaxed);
+        // Reset the progress (0% = started; updated by the stderr reader
+        // thread; the GUI polls fc_chop_get_progress() from a QTimer).
+        PROGRESS.store(0, Ordering::Relaxed);
     }
-    // Reset the progress (0% = started; updated by the stderr reader thread;
-    // the GUI polls fc_chop_get_progress() from a QTimer).
-    PROGRESS.store(0, Ordering::Relaxed);
     // The single-cut (Global) path owns the caller-authored output comments
     // (the GUI's pre-conversion metadata editor rows): take them HERE — at
     // the cut START — so exactly this cut consumes them (the take window is
@@ -2266,7 +2895,9 @@ pub fn chop_with_options_and_cancel(
     };
     // Early failures never reach a sox child: go straight back to idle.
     let fail = |stderr: String| {
-        PROGRESS.store(101, Ordering::Relaxed);
+        if single {
+            PROGRESS.store(101, Ordering::Relaxed);
+        }
         ChopResult { ok: false, exit_code: -1, stderr }
     };
     let fmt = match opts
@@ -2473,28 +3104,38 @@ fn encode_true_12bit(tmp_path: &Path, out_path: &str) -> Result<(), String> {
 /// and refuses every cut past it ("Start position is after expected end of
 /// audio"). When the probe has an authoritative count (RF_TOTAL_SAMPLES tag)
 /// that differs from the declared value and fits the 36-bit field, patch the
-/// field in place ([`crate::streaminfo`]). Returns a note/warning for stderr
-/// (possibly empty) — a failed repair never blocks the cut.
-fn maybe_repair_streaminfo(fmt: InputFormat, in_path: &str) -> String {
-    if fmt != InputFormat::Flac {
-        return String::new();
-    }
-    let p = probe::probe(Path::new(in_path));
-    if !p.ok || !p.total_samples_known || !p.total_samples_from_vorbis {
-        // No authoritative count (or not worth re-checking) → nothing to do.
-        return String::new();
+/// field in place ([`crate::streaminfo`]). Returns a note for stderr
+/// (possibly empty) and whether the header now holds the real total. A repair
+/// that cannot be done never blocks the cut: a total that does not fit the
+/// field (a capture past 2^36 samples) or a file that cannot be written (a
+/// read-only source) is cut through the stdin stream instead
+/// ([`make_flac_stream_feed`]), which needs no header at all.
+fn maybe_repair_streaminfo(flac: Option<&probe::ProbeResult>, in_path: &str) -> (String, bool) {
+    let Some(p) = flac else {
+        return (String::new(), false);
+    };
+    if !p.total_samples_known || !p.total_samples_from_vorbis {
+        // No authoritative count → nothing to repair.
+        return (String::new(), false);
     }
     let declared = p.declared_total_samples;
     let real = p.total_samples;
     if declared == 0 || real == declared {
-        return String::new();
+        return (String::new(), false);
     }
     match crate::streaminfo::repair_declared_total(Path::new(in_path), declared, real) {
-        Ok(true) => format!(
-            "note: repaired STREAMINFO declared total ({declared} → {real}, per the RF_TOTAL_SAMPLES tag) — the capture writer never finalized the header"
+        Ok(true) => (
+            format!(
+                "note: repaired STREAMINFO declared total ({declared} → {real}, per the RF_TOTAL_SAMPLES tag) — the capture writer never finalized the header"
+            ),
+            true,
         ),
-        Ok(false) => String::new(),
-        Err(e) => format!("warning: STREAMINFO repair skipped: {e}"),
+        Ok(false) => (String::new(), false),
+        // Not a warning any more: the cut does not depend on the repair.
+        Err(e) => (
+            format!("note: the STREAMINFO total was left as written ({e})"),
+            false,
+        ),
     }
 }
 
@@ -2506,10 +3147,25 @@ fn maybe_repair_streaminfo(fmt: InputFormat, in_path: &str) -> String {
 /// 2. Any other in-flight failure that still exits 0.
 /// A real cut is always ≥ 1 audio frame; the metadata blocks alone are
 /// ~110 bytes, so < 200 bytes means no frames were written.
-fn validate_cut_output(out_path: &str, stderr: &str) -> Result<(), String> {
-    if stderr.contains("audio shorter than expected") {
+///
+/// `piped_flac`: the cut came from a FLAC source SoX read through a pipe. SoX
+/// then does not know how long the input is, and reports a window it could
+/// not complete as a bare "Last N position(s) not reached." — without the
+/// "(audio shorter than expected)" it adds for a file. Such a cut is just as
+/// short, so it is rejected just the same: a FLAC cut that came out shorter
+/// than asked for was silently accepted whenever the source was 12-bit.
+/// (Packed `.lds` windows are clamped at the end of the data by design, so
+/// they keep the lenient check.)
+fn validate_cut_output(out_path: &str, stderr: &str, piped_flac: bool) -> Result<(), String> {
+    if stderr.contains("audio shorter than expected")
+        || (piped_flac && stderr.contains("position(s) not reached"))
+    {
+        // SoX ran out of audio before the cut window was complete. That is
+        // one of two things, and the message must not guess which: the file
+        // holds less audio than its header/tags say (a trimmed or interrupted
+        // capture), or the window runs past the real end of the stream.
         return Err(format!(
-            "the input's declared sample count is larger than the audio it actually holds (trimmed/piped capture) — sox could not reach the cut start: {stderr}"
+            "the audio ended before the cut was complete, so the cut would have been shorter than asked for and was rejected — the file holds less audio than its header or tags declare, or the cut runs past the real end of the stream.\n{stderr}"
         ));
     }
     let len = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
@@ -2525,8 +3181,13 @@ fn validate_cut_output(out_path: &str, stderr: &str) -> Result<(), String> {
         Err(_) => len < 200,
     };
     if frameless {
+        let said = if stderr.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\n{stderr}")
+        };
         return Err(format!(
-            "sox wrote no audio frames ({len}-byte output) — the input's header total is unreliable or the cut window is past the real end of the stream"
+            "no audio was written ({len}-byte output) — the cut window lies past the real end of the stream, or the input's header total is unreliable{said}"
         ));
     }
     Ok(())
@@ -2717,6 +3378,7 @@ pub fn generate_output_path(in_path: &str, out_dir: &str, stem_override: &str) -
 mod tests {
     use super::*;
 
+    #[cfg(not(feature = "static-sox"))]
     #[test]
     fn parse_ldc_progress_extracts_last_percentage() {
         // The --progress stderr line updates in place with \r; the parser
@@ -2859,9 +3521,29 @@ mod tests {
         let err = validate_cut_output(
             out.to_str().unwrap(),
             "sox WARN trim: Last 2 position(s) not reached (audio shorter than expected).",
+            false,
         )
         .unwrap_err();
-        assert!(err.contains("larger than the audio"), "got: {err}");
+        assert!(err.contains("audio ended before the cut was complete"), "got: {err}");
+        // SoX's own words are kept, not replaced.
+        assert!(err.contains("not reached"), "got: {err}");
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn validate_rejects_a_short_cut_from_a_piped_flac_source() {
+        // Through a pipe SoX does not know the input length, so a window it
+        // could not complete is reported WITHOUT "(audio shorter than
+        // expected)". For a FLAC source that is still a short cut.
+        let dir = std::env::temp_dir().join("fc_test_validate");
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("piped_short.flac");
+        std::fs::write(&out, [0u8; 4096]).unwrap();
+        let msg = "sox WARN trim: Last 1 position(s) not reached.";
+        let err = validate_cut_output(out.to_str().unwrap(), msg, true).unwrap_err();
+        assert!(err.contains("audio ended before the cut was complete"), "got: {err}");
+        // A packed .lds window is clamped at the end of the data by design.
+        assert!(validate_cut_output(out.to_str().unwrap(), msg, false).is_ok());
         let _ = std::fs::remove_file(&out);
     }
 
@@ -2873,8 +3555,8 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let out = dir.join("frameless.flac");
         std::fs::write(&out, [0u8; 110]).unwrap();
-        let err = validate_cut_output(out.to_str().unwrap(), "").unwrap_err();
-        assert!(err.contains("no audio frames"), "got: {err}");
+        let err = validate_cut_output(out.to_str().unwrap(), "", false).unwrap_err();
+        assert!(err.contains("no audio was written"), "got: {err}");
         let _ = std::fs::remove_file(&out);
     }
 
@@ -2890,14 +3572,14 @@ mod tests {
         hdr.extend_from_slice(&[0u8; 34]);
         let header_only = dir.join("hdr_only_real.flac");
         std::fs::write(&header_only, &hdr).unwrap();
-        let err = validate_cut_output(header_only.to_str().unwrap(), "").unwrap_err();
-        assert!(err.contains("no audio frames"), "got: {err}");
+        let err = validate_cut_output(header_only.to_str().unwrap(), "", false).unwrap_err();
+        assert!(err.contains("no audio was written"), "got: {err}");
         let mut with_frame = hdr.clone();
         with_frame.extend_from_slice(&[0xFF, 0xF8, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
         let tiny = dir.join("tiny_real.flac");
         std::fs::write(&tiny, &with_frame).unwrap();
         assert!(with_frame.len() < 200);
-        assert!(validate_cut_output(tiny.to_str().unwrap(), "").is_ok());
+        assert!(validate_cut_output(tiny.to_str().unwrap(), "", false).is_ok());
         let _ = std::fs::remove_file(&header_only);
         let _ = std::fs::remove_file(&tiny);
     }
@@ -2908,7 +3590,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let out = dir.join("real.flac");
         std::fs::write(&out, [0u8; 4096]).unwrap();
-        assert!(validate_cut_output(out.to_str().unwrap(), "").is_ok());
+        assert!(validate_cut_output(out.to_str().unwrap(), "", false).is_ok());
         let _ = std::fs::remove_file(&out);
     }
 
@@ -3095,6 +3777,705 @@ mod tests {
         assert!(tags.contains(&("PROJECT".to_string(), "rocky".to_string())));
         let after = decode12(src_s);
         assert_eq!(after.len(), n, "audio must be intact after the tag edit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- SoX -S stderr: progress + chatter --------------------------------
+    //
+    // The fixtures below are real SoX 14.4.2 `-S` captures (a 20,000,000-
+    // sample cut starting 10,000,000 samples into a 60,000,000-sample file),
+    // `\r` repaints included.
+
+    #[cfg(not(feature = "static-sox"))]
+    const SOX_S_SUCCESS: &str = "\nInput File     : 'src8.flac'\nChannels       : 1\nSample Rate    : 20000\nPrecision      : 8-bit\nDuration       : 00:50:00.00 = 60000000 samples ~ 225000 CDDA sectors\nFile Size      : 56.4M\nBit Rate       : 150k\nSample Encoding: 8-bit FLAC\nComment        : 'Comment=Processed by SoX'\n\n\rIn:16.7% 00:08:20.00 [00:41:40.00] Out:0     [      |      ]        Clip:0    \rIn:20.4% 00:10:11.00 [00:39:49.00] Out:2.22M [ =====|===== ]        Clip:0    \rIn:33.0% 00:16:30.29 [00:33:29.71] Out:9.80M [ =====|===== ]        Clip:0    \rIn:50.0% 00:25:00.24 [00:24:59.76] Out:20.0M [ =====|===== ]        Clip:0    \nDone.\n";
+
+    #[cfg(not(feature = "static-sox"))]
+    const SOX_S_SHORT: &str = "\nInput File     : 'wrap_20msps.flac'\nChannels       : 1\nSample Rate    : 20000\nPrecision      : 8-bit\nDuration       : 156:40:26.16 = 11280523264 samples ~ 4.2302e+07 CDDA sectors\nFile Size      : 36.9M\nBit Rate       : 523\nSample Encoding: 8-bit FLAC\nComments       : \nRF_TOTAL_SAMPLES=80000000000\nRF_SAMPLE_RATE=20000000\nRF_SAMPLE_RATE_KHZ=20000\n\nsox WARN trim: Start position is after expected end of audio.\n\rIn:665%  1041:40:00.00 [00:00:00.00] Out:0     [      |      ]        Clip:0    sox WARN trim: Last 2 position(s) not reached (audio shorter than expected).\n\rIn:665%  1041:40:00.00 [00:00:00.00] Out:0     [      |      ]        Clip:0    \nDone.\n";
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn sox_progress_reads_the_out_field_of_real_status_lines() {
+        // The status line SoX really prints has no "overall:" field — the
+        // parser that looked for one never matched, so the bar never moved.
+        assert!(!SOX_S_SUCCESS.contains("overall:"));
+        assert_eq!(parse_sox_out_samples(SOX_S_SUCCESS), Some(20_000_000));
+        // Mid-run: the LAST status line in the chunk wins.
+        let mid = &SOX_S_SUCCESS[..SOX_S_SUCCESS.find("Out:9.80M").unwrap() + 9];
+        assert_eq!(parse_sox_out_samples(mid), Some(9_800_000));
+        // Every lsx_sigfigs3 shape.
+        for (text, want) in [
+            ("Out:0     [", 0u64),
+            ("Out:999   [", 999),
+            ("Out:1.00k [", 1_000),
+            ("Out:525k  [", 525_000),
+            ("Out:12.3M [", 12_300_000),
+            ("Out:1.05G [", 1_050_000_000),
+            ("Out:2.50T [", 2_500_000_000_000),
+        ] {
+            assert_eq!(parse_sox_out_samples(text), Some(want), "{text}");
+        }
+        assert_eq!(parse_sox_out_samples("no status line here"), None);
+        assert_eq!(parse_sox_out_samples("Out:"), None);
+        assert_eq!(parse_sox_out_samples("Out:abc"), None);
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn sox_progress_is_the_share_of_the_cut_written() {
+        let p = Progress::SoxOut { expected: 20_000_000 };
+        assert_eq!(p.read("In:16.7% 00:08:20.00 [00:41:40.00] Out:0     ["), Some(0));
+        assert_eq!(p.read("In:33.0% 00:16:30.29 [00:33:29.71] Out:9.80M ["), Some(49));
+        // Held at 99 until the child exits (the count is rounded to 3 figures).
+        assert_eq!(p.read(SOX_S_SUCCESS), Some(99));
+        // The In: percentage is NOT the progress: this cut sat at 16.7%..50%.
+        assert_ne!(p.read("In:33.0% 00:16:30.29 [00:33:29.71] Out:9.80M ["), Some(33));
+        assert_eq!(Progress::Silent.read(SOX_S_SUCCESS), None);
+        assert_eq!(Progress::SoxOut { expected: 0 }.read(SOX_S_SUCCESS), None);
+        assert_eq!(
+            Progress::LdcPercent.read("\rcompressing: 42% (100 MiB/240 MiB)"),
+            Some(42)
+        );
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn sox_chatter_is_stripped_and_real_messages_survive() {
+        // A clean run says nothing worth keeping: no input description, no
+        // status line, no "Done." — and none of the source's tags.
+        assert_eq!(clean_sox_stderr(SOX_S_SUCCESS), "");
+        // A failing run keeps exactly SoX's diagnostics — including the one
+        // it printed on the END of a status line.
+        let kept = clean_sox_stderr(SOX_S_SHORT);
+        assert_eq!(
+            kept,
+            "sox WARN trim: Start position is after expected end of audio.\nsox WARN trim: Last 2 position(s) not reached (audio shorter than expected)."
+        );
+        assert!(!kept.contains("RF_TOTAL_SAMPLES") && !kept.contains("Input File"));
+        // Anything that is not -S chatter passes through untouched: a loader
+        // error, a FAIL line carrying the full path SoX was started with.
+        let loader = "/opt/app/sox: error while loading shared libraries: libsox.so.3: cannot open shared object file\n";
+        assert_eq!(clean_sox_stderr(loader), loader.trim_end());
+        let fail = "/tmp/.mount_x/usr/bin/sox FAIL formats: no handler for detected file type `flac'\n";
+        assert_eq!(clean_sox_stderr(fail), fail.trim_end());
+        // A status line with nothing after it leaves nothing.
+        assert_eq!(clean_sox_stderr("In:0.00% 00:00:00.00 [00:00:00.00] Out:0     [      |      ]        Clip:0    "), "");
+    }
+
+    // --- stdin feeders stop when the reader goes away ----------------------
+
+    /// A sink that accepts `limit` bytes and then reports a closed pipe — what
+    /// SoX's stdin does once SoX has its trim window (or has been killed).
+    #[cfg(not(feature = "static-sox"))]
+    struct ClosingPipe {
+        limit: usize,
+        taken: usize,
+        writes_after_close: usize,
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    impl std::io::Write for ClosingPipe {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.taken >= self.limit {
+                self.writes_after_close += 1;
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            let n = buf.len().min(self.limit - self.taken);
+            self.taken += n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn twelve_bit_feed_stops_decoding_when_sox_closes_the_pipe() {
+        // 2,000,000 samples; the reader goes away after 100,000 bytes. The
+        // feeder must stop there — it used to treat the closed pipe as a
+        // successful write and decode the remaining 1.95 million samples
+        // into it (on a real capture: the rest of the tape, every cut).
+        use crate::ogg::testutil::lcg_samples;
+        let samples = lcg_samples(2_000_000, 9);
+        let p = std::env::temp_dir().join(format!("fc_feed12-{}.flac", std::process::id()));
+        crate::enc12::encode_12bit_mono(samples.iter().map(|&v| Ok(v)), 40_000, samples.len() as u64, &p).unwrap();
+        let mut reader = claxon::FlacReader::open(&p).unwrap();
+        let mut pipe = ClosingPipe { limit: 100_000, taken: 0, writes_after_close: 0 };
+        let fed = pump_12bit_s16(&mut reader, &mut pipe).unwrap();
+        assert!(fed <= 100_000 / 2 + 4096, "fed {fed} samples into a closed pipe");
+        assert!(pipe.writes_after_close <= 1, "kept writing: {} writes after close", pipe.writes_after_close);
+        // With a reader that never closes, every sample arrives, x16.
+        let mut reader = claxon::FlacReader::open(&p).unwrap();
+        let mut all: Vec<u8> = Vec::new();
+        assert_eq!(pump_12bit_s16(&mut reader, &mut all).unwrap(), samples.len() as u64);
+        assert_eq!(all.len(), samples.len() * 2);
+        for (i, &v) in samples.iter().enumerate().step_by(9973) {
+            assert_eq!(i16::from_le_bytes([all[2 * i], all[2 * i + 1]]), v * 16);
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn lds_feed_stops_unpacking_when_sox_closes_the_pipe() {
+        // 40 MiB of packed groups asked for in full; the reader goes away
+        // after the first 8 MiB batch. A cancelled whole-file conversion used
+        // to keep unpacking (and reading) the entire rest of the source.
+        struct CountingZeros(u64);
+        impl std::io::Read for CountingZeros {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                for b in buf.iter_mut() {
+                    *b = 0x80;
+                }
+                self.0 += buf.len() as u64;
+                Ok(buf.len())
+            }
+        }
+        let mut src = CountingZeros(0);
+        let mut pipe = ClosingPipe { limit: 9 << 20, taken: 0, writes_after_close: 0 };
+        let target: u64 = 32 << 20; // samples
+        let fed = pump_lds_s16(&mut src, &mut pipe, target).unwrap();
+        assert!(fed < target / 2, "fed {fed} of {target} samples into a closed pipe");
+        assert!(src.0 < 16 << 20, "read {} source bytes after the pipe closed", src.0);
+        assert!(pipe.writes_after_close <= 1);
+        // And the complete window arrives when the reader stays: 10 samples.
+        let mut src = std::io::Cursor::new(vec![0x80u8; 15]);
+        let mut all: Vec<u8> = Vec::new();
+        assert_eq!(pump_lds_s16(&mut src, &mut all, 10).unwrap(), 10);
+        assert_eq!(all.len(), 20);
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn byte_feed_stops_when_sox_closes_the_pipe() {
+        let mut src = std::io::Cursor::new(vec![7u8; 6 << 20]);
+        let mut pipe = ClosingPipe { limit: 1 << 20, taken: 0, writes_after_close: 0 };
+        let fed = pump_bytes(&mut src, &mut pipe, "test").unwrap();
+        assert!(fed <= 1 << 20);
+        assert!(src.position() <= 3 << 20, "read on after the pipe closed");
+        let mut src = std::io::Cursor::new(vec![7u8; 12345]);
+        let mut all: Vec<u8> = Vec::new();
+        assert_eq!(pump_bytes(&mut src, &mut all, "test").unwrap(), 12345);
+    }
+
+    // --- the output can never be the input; failed cuts leave nothing ------
+
+    #[test]
+    fn a_cut_onto_the_input_itself_is_refused_and_the_source_is_untouched() {
+        use crate::flacseek::testutil::{build, Spec};
+        let dir = std::env::temp_dir().join(format!("fc_same_file-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let (bytes, _) = build(&Spec::fixed(40 * 4096, 4096));
+        let src = dir.join("capture.flac");
+        std::fs::write(&src, &bytes).unwrap();
+        let src_s = src.to_str().unwrap().to_string();
+        // The same file under three spellings: itself, a `..` detour, and
+        // (Unix) a symlink and a hard link.
+        let mut spellings = vec![
+            src_s.clone(),
+            dir.join("sub").join("..").join("capture.flac").to_string_lossy().into_owned(),
+        ];
+        let _ = std::fs::create_dir_all(dir.join("sub"));
+        #[cfg(unix)]
+        {
+            let sym = dir.join("alias.flac");
+            let _ = std::fs::remove_file(&sym);
+            std::os::unix::fs::symlink(&src, &sym).unwrap();
+            spellings.push(sym.to_string_lossy().into_owned());
+            let hard = dir.join("hardlink.flac");
+            let _ = std::fs::remove_file(&hard);
+            std::fs::hard_link(&src, &hard).unwrap();
+            spellings.push(hard.to_string_lossy().into_owned());
+        }
+        for out in &spellings {
+            let r = chop_with_options(&src_s, out, 0, 4096, ChopOptions { is_rf: true, ..Default::default() });
+            assert!(!r.ok, "a cut onto the input was allowed via {out}");
+            assert!(r.stderr.contains("input file itself"), "got: {}", r.stderr);
+            assert_eq!(std::fs::read(&src).unwrap(), bytes, "the source was modified via {out}");
+        }
+        // A different, not-yet-existing output is not "the same file".
+        assert!(!same_file(&src, &dir.join("capture-cut.flac")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_cut_removes_what_it_wrote_but_never_a_file_it_did_not_touch() {
+        // True 12-bit source, plain trim (pure Rust: no SoX needed). The cut
+        // window runs past the end of the audio, so the encoder fails AFTER it
+        // has started writing the output.
+        use crate::ogg::testutil::lcg_samples;
+        let dir = std::env::temp_dir().join(format!("fc_failed_out-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let samples = lcg_samples(20_000, 3);
+        let src = dir.join("src12.flac");
+        crate::enc12::encode_12bit_mono(samples.iter().map(|&v| Ok(v)), 40_000, 20_000, &src).unwrap();
+        let out = dir.join("cut.flac");
+        let r = chop_with_options(
+            src.to_str().unwrap(),
+            out.to_str().unwrap(),
+            15_000,
+            10_000, // only 5,000 samples exist past the start
+            ChopOptions { is_rf: true, ..Default::default() },
+        );
+        assert!(!r.ok, "a short cut was accepted");
+        assert!(!out.exists(), "the failed cut left {} behind", out.display());
+
+        // A cut refused before anything is written leaves an existing output
+        // file exactly as it was (here: the input does not exist).
+        std::fs::write(&out, b"an earlier, good cut").unwrap();
+        let r = chop_with_options(
+            dir.join("missing.flac").to_str().unwrap(),
+            out.to_str().unwrap(),
+            0,
+            10,
+            ChopOptions::default(),
+        );
+        assert!(!r.ok);
+        assert_eq!(std::fs::read(&out).unwrap(), b"an earlier, good cut");
+
+        // And a failed cut that DID overwrite an existing output removes it —
+        // what is left there is no longer the earlier cut.
+        let r = chop_with_options(
+            src.to_str().unwrap(),
+            out.to_str().unwrap(),
+            15_000,
+            10_000,
+            ChopOptions { is_rf: true, ..Default::default() },
+        );
+        assert!(!r.ok);
+        assert!(!out.exists(), "a truncated output was left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 12-bit cuts start at the cut, not at sample 0 ---------------------
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn twelve_bit_source_opens_at_the_frame_holding_the_cut() {
+        use crate::ogg::testutil::lcg_samples;
+        let n = 300_000usize;
+        let samples = lcg_samples(n, 11);
+        let p = std::env::temp_dir().join(format!("fc_open12-{}.flac", std::process::id()));
+        crate::enc12::encode_12bit_mono(samples.iter().map(|&v| Ok(v)), 40_000, n as u64, &p).unwrap();
+        let path = p.to_str().unwrap();
+        for start in [0u64, 1, 4095, 4096, 123_456, 299_999] {
+            let (mut reader, first) = open_12bit_source(path, start).unwrap();
+            // Never more than one block (4096) of decoding before the cut.
+            assert!(first <= start && start - first < 4096, "start {start} -> first {first}");
+            let got: Vec<i32> = reader
+                .samples()
+                .skip((start - first) as usize)
+                .take(50)
+                .map(|s| s.unwrap())
+                .collect();
+            let want: Vec<i32> = samples[start as usize..(start as usize + 50).min(n)]
+                .iter()
+                .map(|&v| i32::from(v))
+                .collect();
+            assert_eq!(got, want, "start {start}");
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn an_interrupted_twelve_bit_capture_converts_up_to_its_last_complete_frame() {
+        if !sox_available() {
+            eprintln!("skipping: no usable sox");
+            return;
+        }
+        // A 12-bit capture killed mid-frame, header never finalized. A
+        // conversion cut that ends exactly on the last complete frame must
+        // succeed: the feeder reads ahead of SoX and runs into the broken
+        // frame after the window, which used to fail the cut (or not,
+        // depending on whether SoX had closed the pipe yet).
+        use crate::ogg::testutil::lcg_samples;
+        let n = 50 * 4096usize;
+        let samples = lcg_samples(n, 21);
+        let dir = std::env::temp_dir().join(format!("fc_int12-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let whole = dir.join("whole.flac");
+        crate::enc12::encode_12bit_mono(samples.iter().map(|&v| Ok(v)), 40_000, n as u64, &whole).unwrap();
+        let mut bytes = std::fs::read(&whole).unwrap();
+        // total_samples -> 0 (never finalized) and the last frame cut short.
+        let packed = u64::from_be_bytes(bytes[18..26].try_into().unwrap()) & !((1u64 << 36) - 1);
+        bytes[18..26].copy_from_slice(&packed.to_be_bytes());
+        bytes.truncate(bytes.len() - 2500);
+        let src = dir.join("killed_12-bit_40msps.flac");
+        std::fs::write(&src, &bytes).unwrap();
+        let p = probe::probe(&src);
+        assert!(p.ok && p.total_samples_known, "{}", p.error);
+        assert_eq!(p.total_samples, 49 * 4096, "the broken frame must not count");
+
+        let out = dir.join("tail8.flac");
+        let (start, len) = (p.total_samples - 30_000, 30_000u64);
+        let r = chop_with_options(
+            src.to_str().unwrap(),
+            out.to_str().unwrap(),
+            start,
+            len,
+            ChopOptions { is_rf: true, output_bits: Some(16), ..Default::default() },
+        );
+        assert!(r.ok, "{}", r.stderr);
+        let want: Vec<i32> = samples[start as usize..(start + len) as usize]
+            .iter()
+            .map(|&v| i32::from(v) * 16)
+            .collect();
+        assert_eq!(decode_all(out.to_str().unwrap()), want);
+
+        // A window that DOES reach into the broken frame is rejected, with
+        // the reason, and leaves nothing behind.
+        let bad = dir.join("into_broken.flac");
+        let r = chop_with_options(
+            src.to_str().unwrap(),
+            bad.to_str().unwrap(),
+            start,
+            len + 2000,
+            ChopOptions { is_rf: true, output_bits: Some(16), ..Default::default() },
+        );
+        assert!(!r.ok, "a cut into the broken frame was accepted");
+        assert!(r.stderr.contains("audio ended before the cut was complete"), "got: {}", r.stderr);
+        assert!(r.stderr.contains("could not be read further"), "got: {}", r.stderr);
+        assert!(!bad.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deep_twelve_bit_plain_cut_is_sample_exact() {
+        // The pure-Rust keep-precision path, cutting near the end of the file.
+        use crate::ogg::testutil::lcg_samples;
+        let n = 400_000usize;
+        let samples = lcg_samples(n, 5);
+        let dir = std::env::temp_dir().join(format!("fc_deep12-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("src.flac");
+        crate::enc12::encode_12bit_mono(samples.iter().map(|&v| Ok(v)), 40_000, n as u64, &src).unwrap();
+        for (i, (start, len)) in [(390_001u64, 9_999u64), (4095, 2), (250_000, 100_000)].into_iter().enumerate() {
+            let out = dir.join(format!("cut{i}.flac"));
+            let r = chop_with_options(
+                src.to_str().unwrap(),
+                out.to_str().unwrap(),
+                start,
+                len,
+                ChopOptions { is_rf: true, ..Default::default() },
+            );
+            assert!(r.ok, "start {start}: {}", r.stderr);
+            let want: Vec<i32> = samples[start as usize..(start + len) as usize]
+                .iter()
+                .map(|&v| i32::from(v))
+                .collect();
+            assert_eq!(decode12(out.to_str().unwrap()), want, "start {start} len {len}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- cuts SoX could not reach by the header total ----------------------
+
+    /// Decode a FLAC into its (interleaved) samples.
+    #[cfg(not(feature = "static-sox"))]
+    fn decode_all(path: &str) -> Vec<i32> {
+        let mut r = claxon::FlacReader::open(path).unwrap();
+        r.samples().map(|s| s.unwrap()).collect()
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn cuts_past_the_36_bit_wrap_point_are_sample_exact() {
+        if !sox_available() {
+            eprintln!("skipping: no usable sox");
+            return;
+        }
+        // A capture of 2^36 + 1.5 billion samples (57 min + at 20 MSPS):
+        // STREAMINFO can only hold the wrapped total (1.5 billion), the RF
+        // tag holds the real one. Constant frames keep it to ~13 MB.
+        use crate::flacseek::testutil::{build, expected_constant, Spec};
+        let block = 65_535u32;
+        let wrap = probe::FLAC_TOTAL_SAMPLES_FIELD_MOD;
+        let total: u64 = wrap + 1_500_000_000;
+        let mut spec = Spec::fixed(total, block);
+        spec.comments = Some(vec![
+            format!("RF_TOTAL_SAMPLES={total}"),
+            "RF_SAMPLE_RATE=20000000".to_string(),
+            "PROJECT=wrap".to_string(),
+        ]);
+        let (bytes, _) = build(&spec);
+        let dir = std::env::temp_dir().join(format!("fc_wrap-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("long_8-bit_20msps.flac");
+        std::fs::write(&src, &bytes).unwrap();
+        let declared = total - wrap; // what the header says
+        let cases: [(&str, u64, u64, bool); 5] = [
+            // (name, start, length, streamed?)
+            ("inside the declared total", 1_000_000_007, 250_000, false),
+            ("ending exactly at the declared total", declared - 100_000, 100_000, false),
+            ("straddling the declared total", declared - 70_000, 200_000, true),
+            ("past the declared total", declared + 5_000_000_123, 300_000, true),
+            ("the last samples of the capture", total - 131_072, 131_072, true),
+        ];
+        for (i, (name, start, len, streamed)) in cases.into_iter().enumerate() {
+            let out = dir.join(format!("cut{i}.flac"));
+            let r = chop_with_options(
+                src.to_str().unwrap(),
+                out.to_str().unwrap(),
+                start,
+                len,
+                ChopOptions { is_rf: true, ..Default::default() },
+            );
+            assert!(r.ok, "{name}: {}", r.stderr);
+            assert_eq!(
+                r.stderr.contains("cut streamed from the frame"),
+                streamed,
+                "{name}: wrong path taken — notes: {}",
+                r.stderr
+            );
+            assert_eq!(
+                decode_all(out.to_str().unwrap()),
+                expected_constant(start, len, block),
+                "{name}: samples differ"
+            );
+            // The source's own tags ride along, and the RF totals are the cut's.
+            let (_, tags) = crate::tags::read_all_comments(&out).unwrap();
+            assert!(tags.iter().any(|(k, v)| k == "PROJECT" && v == "wrap"), "{name}: {tags:?}");
+            assert!(
+                tags.iter().any(|(k, v)| k == "RF_TOTAL_SAMPLES" && *v == len.to_string()),
+                "{name}: {tags:?}"
+            );
+            // The notes carry no SoX -S chatter.
+            assert!(!r.stderr.contains("Input File") && !r.stderr.contains("In:"), "{name}: {}", r.stderr);
+        }
+        // The source header is still the wrapped value: nothing was patched
+        // (the real total does not fit the field).
+        assert_eq!(probe::probe(&src).declared_total_samples, declared);
+        assert_eq!(std::fs::read(&src).unwrap(), bytes, "the source was modified");
+
+        // A window that runs past the real end is still rejected, in plain
+        // words, and leaves no file.
+        let out = dir.join("past_end.flac");
+        let r = chop_with_options(
+            src.to_str().unwrap(),
+            out.to_str().unwrap(),
+            total - 1000,
+            5000,
+            ChopOptions { is_rf: true, ..Default::default() },
+        );
+        assert!(!r.ok);
+        assert!(r.stderr.contains("audio ended before the cut was complete"), "got: {}", r.stderr);
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn a_wrapped_capture_converts_through_the_stream_too() {
+        if !sox_available() {
+            eprintln!("skipping: no usable sox");
+            return;
+        }
+        // The same reach problem with output processing on top: 6-bit (two
+        // SoX passes) and 16-bit, from past the wrap point.
+        use crate::flacseek::testutil::{build, expected_constant, Spec};
+        let block = 65_535u32;
+        let total: u64 = probe::FLAC_TOTAL_SAMPLES_FIELD_MOD + 300_000_000;
+        let mut spec = Spec::fixed(total, block);
+        spec.comments = Some(vec![
+            format!("RF_TOTAL_SAMPLES={total}"),
+            "RF_SAMPLE_RATE=20000000".to_string(),
+        ]);
+        let (bytes, _) = build(&spec);
+        let dir = std::env::temp_dir().join(format!("fc_wrapconv-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("long.flac");
+        std::fs::write(&src, &bytes).unwrap();
+        let (start, len) = (total - 200_000, 150_000u64);
+        let want8 = expected_constant(start, len, block);
+
+        let out16 = dir.join("cut16.flac");
+        let r = chop_with_options(
+            src.to_str().unwrap(),
+            out16.to_str().unwrap(),
+            start,
+            len,
+            ChopOptions { is_rf: true, output_bits: Some(16), ..Default::default() },
+        );
+        assert!(r.ok, "16-bit: {}", r.stderr);
+        let want16: Vec<i32> = want8.iter().map(|v| v * 256).collect();
+        assert_eq!(decode_all(out16.to_str().unwrap()), want16);
+
+        let out6 = dir.join("cut6.flac");
+        let r = chop_with_options(
+            src.to_str().unwrap(),
+            out6.to_str().unwrap(),
+            start,
+            len,
+            ChopOptions { is_rf: true, output_bits: Some(6), ..Default::default() },
+        );
+        assert!(r.ok, "6-bit: {}", r.stderr);
+        let got6 = decode_all(out6.to_str().unwrap());
+        assert_eq!(got6.len() as u64, len);
+        assert!(got6.iter().all(|v| v % 4 == 0), "6-bit grid");
+        assert!(got6.iter().zip(&want8).all(|(g, w)| (g - w).abs() <= 2), "6-bit values");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn a_read_only_source_with_an_unfinalized_header_is_cut_without_patching_it() {
+        if !sox_available() {
+            eprintln!("skipping: no usable sox");
+            return;
+        }
+        // The MISRC case: STREAMINFO holds count/1000, the RF tag the real
+        // count. Normally the header is repaired in place; a read-only source
+        // (an archive drive, optical media) cannot be — the cut must work
+        // anyway, and the file must not change.
+        use crate::flacseek::testutil::{build, expected_constant, Spec};
+        let block = 4096u32;
+        let total: u64 = 3_000_000;
+        let mut spec = Spec::fixed(total, block);
+        spec.declared = total / 1000;
+        spec.comments = Some(vec![
+            format!("RF_TOTAL_SAMPLES={total}"),
+            "RF_SAMPLE_RATE=20000000".to_string(),
+        ]);
+        let (bytes, _) = build(&spec);
+        let dir = std::env::temp_dir().join(format!("fc_readonly-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("misrc.flac");
+        std::fs::write(&src, &bytes).unwrap();
+        let mut perms = std::fs::metadata(&src).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&src, perms).unwrap();
+
+        let out = dir.join("cut.flac");
+        let (start, len) = (2_000_001u64, 500_000u64);
+        let r = chop_with_options(
+            src.to_str().unwrap(),
+            out.to_str().unwrap(),
+            start,
+            len,
+            ChopOptions { is_rf: true, ..Default::default() },
+        );
+        assert!(r.ok, "{}", r.stderr);
+        assert_eq!(decode_all(out.to_str().unwrap()), expected_constant(start, len, block));
+        assert!(!r.stderr.contains("warning:"), "a cut that worked must not warn: {}", r.stderr);
+
+        // Restore write permission so the temp dir can be removed (Windows
+        // refuses to delete a read-only file).
+        let mut perms = std::fs::metadata(&src).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(&src, perms);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn an_unfinalized_capture_cuts_to_its_last_complete_frame() {
+        if !sox_available() {
+            eprintln!("skipping: no usable sox");
+            return;
+        }
+        // STREAMINFO total = 0 and the last frame cut off mid-write (a capture
+        // that was killed). The probe's length is the complete frames; a cut
+        // "to the end" planned from it succeeds and is exact.
+        use crate::flacseek::testutil::{build, Spec};
+        fn fill(i: u64) -> u8 {
+            (i.wrapping_mul(2654435761) >> 9) as u8
+        }
+        let mut spec = Spec::fixed(300 * 4096, 4096);
+        spec.declared = 0;
+        spec.verbatim = Some(fill);
+        let (bytes, offsets) = build(&spec);
+        let dir = std::env::temp_dir().join(format!("fc_unfinal-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("killed.flac");
+        std::fs::write(&src, &bytes[..offsets[299] as usize + 2000]).unwrap();
+        let p = probe::probe(&src);
+        assert!(p.ok && p.total_samples_known, "{}", p.error);
+        assert_eq!(p.total_samples, 299 * 4096);
+        let (start, len) = (p.total_samples - 50_000, 50_000u64);
+        let out = dir.join("tail.flac");
+        let r = chop_with_options(
+            src.to_str().unwrap(),
+            out.to_str().unwrap(),
+            start,
+            len,
+            ChopOptions { is_rf: true, ..Default::default() },
+        );
+        assert!(r.ok, "{}", r.stderr);
+        assert!(r.stderr.contains("declares no length"), "notes: {}", r.stderr);
+        let want: Vec<i32> = (start..start + len).map(|i| i32::from(fill(i) as i8)).collect();
+        assert_eq!(decode_all(out.to_str().unwrap()), want);
+        // From sample 0 SoX reads the file itself (no seek involved).
+        let head = dir.join("head.flac");
+        let r = chop_with_options(
+            src.to_str().unwrap(),
+            head.to_str().unwrap(),
+            0,
+            30_000,
+            ChopOptions { is_rf: true, ..Default::default() },
+        );
+        assert!(r.ok, "{}", r.stderr);
+        assert!(!r.stderr.contains("streamed"), "notes: {}", r.stderr);
+        let want: Vec<i32> = (0..30_000u64).map(|i| i32::from(fill(i) as i8)).collect();
+        assert_eq!(decode_all(head.to_str().unwrap()), want);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn a_wav_conversion_is_verified_bit_perfect() {
+        if !sox_available() {
+            eprintln!("skipping: no usable sox");
+            return;
+        }
+        // An ordinary 16-bit stereo PCM WAV (fmt, then data). The verify pass
+        // could never find the data chunk of one, so every WAV conversion
+        // ended with "warning: verify: could not run" (and a warning popup
+        // in the GUI) instead of the PASS verdict.
+        let frames = 6000usize;
+        let vals: Vec<i16> = (0..frames * 2)
+            .map(|i| (((i * 7919) % 60_000) as i32 - 30_000) as i16)
+            .collect();
+        let pcm: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&((36 + pcm.len()) as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm);
+        let dir = std::env::temp_dir().join(format!("fc_wavverify-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("linear.wav");
+        std::fs::write(&src, &wav).unwrap();
+        let out = dir.join("linear-cut.flac");
+        let (start, len) = (1000u64, 4000u64);
+        let r = chop_with_options(
+            src.to_str().unwrap(),
+            out.to_str().unwrap(),
+            start,
+            len,
+            ChopOptions::default(),
+        );
+        assert!(r.ok, "{}", r.stderr);
+        assert!(
+            r.stderr.contains("verify: PASS (4000 samples, bit-perfect)"),
+            "notes: {}",
+            r.stderr
+        );
+        assert!(!r.stderr.contains("warning:"), "notes: {}", r.stderr);
+        let want: Vec<i32> = vals[(start * 2) as usize..((start + len) * 2) as usize]
+            .iter()
+            .map(|&v| i32::from(v))
+            .collect();
+        assert_eq!(decode_all(out.to_str().unwrap()), want);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,11 +1,25 @@
 #!/usr/bin/env bash
 # Build a minimal static libSoX (+ static libFLAC + zlib) for self-contained
-# FLAC-Chop builds. Produces $PREFIX/lib/libsox.a and friends, plus sox.h.
+# FLAC-Chop builds. Produces $PREFIX/lib/libsox.a and friends, plus sox.h —
+# and $PREFIX/bin/sox, a `sox` executable with FLAC support compiled IN.
+#
+# That executable is what the Linux AppImage bundles. The distribution's own
+# `sox` (Debian/Ubuntu) cannot be bundled: it is built with its formats as
+# separate plugins that libsox loads from a directory compiled into it
+# (/usr/lib/<triplet>/sox/libsox_fmt_flac.so, package libsox-fmt-base). A
+# copy of that binary runs and answers --version anywhere, but on a machine
+# without those plugins it has no FLAC handler at all, and every cut fails
+# with "no handler for detected file type `flac'".
 #
 # SoX is configured with only the FLAC format handler and the built-in effects
 # (trim / sinc / rate / dither) — no ogg/vorbis/mpeg/mad/lame/png/sndfile/etc.,
-# so the dep tree stays tiny. FLAC-Chop only ever reads/writes FLAC and uses
+# and no plugin loader, so the dep tree stays tiny and nothing is picked up
+# from whatever happens to be installed on the build machine. FLAC-Chop only
+# ever reads/writes FLAC (and raw/WAV, which are always built in) and uses
 # those four effects, so this is sufficient.
+#
+# This file must keep LF line endings (.gitattributes pins it): with CRLF,
+# bash stops at `set -euo pipefail` ("invalid option name").
 #
 # Usage: deps/build-sox-static.sh <prefix>
 # Env:   CC, CXX, CFLAGS, CXXFLAGS, LDFLAGS, MAKEFLAGS (honored)
@@ -122,6 +136,10 @@ build_sox() {
   # declarations, int-conversion, and incompatible pointer types as errors by
   # default, which breaks the build. Downgrade them to warnings.
   export CFLAGS="$CFLAGS -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-pointer-types"
+  # The two ac_cv_* settings at the end stop configure from adding -lgsm /
+  # -llpc10 to the link line just because the build machine has them (it does
+  # so even with the formats disabled), so the result depends only on this
+  # script.
   ./configure \
     --enable-static \
     --disable-shared \
@@ -142,12 +160,37 @@ build_sox() {
     --without-sndio \
     --without-amr \
     --without-pulseaudio \
-    --without-sun-audio
+    --without-sun-audio \
+    --without-gsm \
+    --without-lpc10 \
+    --without-wavpack \
+    --without-id3tag \
+    --without-magic \
+    --without-ladspa \
+    --without-libltdl \
+    ac_cv_lib_gsm_gsm_create=no \
+    ac_cv_lib_lpc10_create_lpc10_encoder_state=no
   make -j"$NJOBS"
   make install
   # SoX installs libsox.a as libsox.a (and on some platforms libsox.la).
   test -f "$PREFIX/lib/libsox.a"
   test -f "$PREFIX/include/sox.h"
+  # The executable must handle FLAC by itself (no plugin, no host library).
+  local sox_bin="$PREFIX/bin/sox"
+  [ -x "$sox_bin" ] || sox_bin="$PREFIX/bin/sox.exe"
+  if [ -x "$sox_bin" ]; then
+    # Captured, not piped into `grep -q`: under pipefail a grep that exits on
+    # its first match makes the pipeline "fail" with SIGPIPE.
+    local fmt_info
+    fmt_info="$("$sox_bin" --help-format flac 2>&1 || true)"
+    case "$fmt_info" in
+      *"Format: flac"*) ;;
+      *)
+        echo "::error::the built sox has no FLAC support" >&2
+        exit 1
+        ;;
+    esac
+  fi
 }
 
 build_zlib

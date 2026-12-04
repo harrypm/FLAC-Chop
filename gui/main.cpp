@@ -143,7 +143,10 @@ static int detectLaunchMode(QStringList& args, GuiLaunch& gl, bool& activateGui)
         return 1;
     }
     // A single positional argument that is not a flag: a file to pre-load.
-    if (args.size() == 2 && !args[1].startsWith(QLatin1String("--"))) {
+    // Anything starting with a dash is a flag — `-h` used to be taken for a
+    // file named "-h" here, so `flac-chop -h` opened the GUI (and a failed
+    // probe of "-h") instead of printing the help.
+    if (args.size() == 2 && !args[1].startsWith(QLatin1Char('-'))) {
         gl.file = args[1];
         activateGui = true;
         return 1;
@@ -401,6 +404,17 @@ static int runCli(int argc, char* argv[])
         } else {
             outPath = outArg;
         }
+        // Make the output's directory if it is not there yet (the GUI does
+        // the same before a cut). Without it SoX fails with "can't open
+        // output file ...: No such file or directory" — after the probe and
+        // the plan have already succeeded.
+        {
+            const QString outParent = QFileInfo(outPath).absolutePath();
+            if (!QDir().exists(outParent) && !QDir().mkpath(outParent)) {
+                std::fprintf(stderr, "cannot create the output directory: %s\n", qPrintable(outParent));
+                return 1;
+            }
+        }
         std::printf("plan: start=%llu len=%llu samples%s (header_rate %llu Hz, is_rf=%d) -> %s\n",
                      (unsigned long long)plan.start_samples,
                      (unsigned long long)plan.length_samples,
@@ -431,7 +445,13 @@ static int runCli(int argc, char* argv[])
             }
             return 0;
         }
-        std::fprintf(stderr, "sox failed (exit %d): %s\n", r.exit_code, r.stderr_buf);
+        // Not every failure is SoX's (a refused output path, an unreadable
+        // source, a missing SoX): report the reason as it is, and name SoX's
+        // exit code only when SoX actually ran and returned one.
+        if (r.exit_code > 0)
+            std::fprintf(stderr, "cut failed (sox exit %d): %s\n", r.exit_code, r.stderr_buf);
+        else
+            std::fprintf(stderr, "cut failed: %s\n", r.stderr_buf);
         return 1;
     }
     // --help / -h / unknown
@@ -591,6 +611,24 @@ int main(int argc, char* argv[])
         appIcon.addFile(":/icons/flac-chop-icon.png");
     }
     app.setWindowIcon(appIcon);
+
+    // The file to pre-load, re-read from Qt's argument list now that the
+    // application object exists. On Windows main()'s argv is in the ANSI code
+    // page, so a path with characters outside it (e.g. a Japanese tape title
+    // on a Western-locale system) arrived with '?' in their place and failed
+    // to load — from "Open with", a drop onto the exe, and --gui alike. Qt
+    // builds arguments() from the wide command line there. On Linux/macOS
+    // the two lists are identical.
+    {
+        QStringList qtArgs = QCoreApplication::arguments();
+        GuiLaunch fromQt;
+        bool activateFromQt = false;
+        if (qtArgs.size() == rawArgs.size()
+            && detectLaunchMode(qtArgs, fromQt, activateFromQt) == 1
+            && activateFromQt == activateGui) {
+            gui.file = fromQt.file;
+        }
+    }
 
     MainWindow w;
     w.setWindowIcon(appIcon);

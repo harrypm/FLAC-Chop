@@ -1,0 +1,6 @@
+# Shell scripts must be LF in every checkout: with CRLF, bash on Linux/macOS
+# fails on the first `set -euo pipefail` ("invalid option name") — which is
+# how deps/build-sox-static.sh, committed from Windows, came to be unusable on
+# the Linux runners that need it.
+*.sh text eol=lf
+assets/appimage/AppRun text eol=lf

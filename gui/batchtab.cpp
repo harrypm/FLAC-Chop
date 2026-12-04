@@ -140,8 +140,11 @@ BatchTab::BatchTab(QWidget* parent)
         m_deleteAfterVerifyCheck->setChecked(
             s.value(QStringLiteral("batch/deleteAfterVerify"), false).toBool());
     }
-    if (!fc_sox_available())
-        m_statusLabel->setText(tr("WARNING: SoX not found (bundled or PATH) — processing will fail."));
+    {
+        QByteArray why(600, '\0');
+        if (fc_sox_problem(why.data(), why.size()) != 0)
+            m_statusLabel->setText(tr("WARNING: %1").arg(QString::fromUtf8(why.constData())));
+    }
 }
 
 void BatchTab::buildUi()
@@ -814,7 +817,7 @@ void BatchTab::processQueue()
                                // output either (same skip-existing reasoning).
                                QFile::remove(job.output);
                                res.message = err.isEmpty()
-                                   ? tr("sox exit %1").arg(r.exit_code)
+                                   ? tr("no reason was reported (sox exit %1)").arg(r.exit_code)
                                    : err;
                                return res;
                            })});

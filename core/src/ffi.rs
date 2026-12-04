@@ -33,6 +33,43 @@ fn set_str(buf: &mut [c_char], s: &str) {
     buf[n] = 0;
 }
 
+/// Fit a chop result's notes into the fixed FFI buffer WITHOUT losing the
+/// lines that matter most. The notes are written in the order things
+/// happened, so the verdicts the user acts on — `verify: PASS/FAILED` and the
+/// output checksum — are always the LAST lines; a plain truncation at the
+/// buffer size drops exactly those when an earlier line is long. When the
+/// text does not fit, keep the head (what happened first: the error itself,
+/// the provenance note) and the tail (the verdicts), cut on line boundaries,
+/// with a marker where lines were dropped.
+fn fit_notes(text: &str, cap: usize) -> String {
+    if text.len() <= cap {
+        return text.to_string();
+    }
+    const MARK: &str = "\n[…]\n";
+    let budget = cap.saturating_sub(MARK.len());
+    let tail_budget = budget * 3 / 5;
+    // Tail: whole lines from the end, within the budget.
+    let mut tail_start = text.len();
+    for (i, _) in text.rmatch_indices('\n') {
+        if text.len() - (i + 1) > tail_budget {
+            break;
+        }
+        tail_start = i + 1;
+    }
+    let tail = &text[tail_start..];
+    // Head: as much of the start as still fits, cut at a char boundary.
+    let mut head_end = budget.saturating_sub(tail.len()).min(tail_start);
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let head = text[..head_end].trim_end();
+    if tail.is_empty() {
+        // One enormous line: nothing to preserve at the end.
+        return head.to_string();
+    }
+    format!("{head}{MARK}{tail}")
+}
+
 /// Format a caught panic payload into a short message.
 fn panic_msg(payload: Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&'static str>() {
@@ -497,7 +534,8 @@ fn fc_chop_impl(
         let r = chop::chop_with_options_and_cancel(i, o, start_samples, length_samples, opts, cancel);
         out.ok = if r.ok { 1 } else { 0 };
         out.exit_code = r.exit_code;
-        set_str(&mut out.stderr_buf, &r.stderr);
+        let cap = out.stderr_buf.len() - 1;
+        set_str(&mut out.stderr_buf, &fit_notes(&r.stderr, cap));
     }
 }
 
@@ -551,13 +589,32 @@ pub extern "C" fn fc_generate_output_path(
     }
 }
 
-/// 1 if `sox` is on PATH and runnable, else 0.
+/// 1 if a usable `sox` (one that starts AND handles FLAC) is bundled beside
+/// the app or on PATH, else 0.
 #[no_mangle]
 pub extern "C" fn fc_sox_available() -> i32 {
     if chop::sox_available() {
         1
     } else {
         0
+    }
+}
+
+/// Why SoX cannot be used, for display: returns 0 when SoX is fine (the
+/// buffer gets an empty string), 1 when it is not — with the reason and the
+/// fix in `buf` ("not found" and "found, but without FLAC support" are
+/// different problems with different fixes). Appended ABI.
+#[no_mangle]
+pub extern "C" fn fc_sox_problem(buf: *mut c_char, buf_len: usize) -> i32 {
+    match chop::sox_problem() {
+        Some(msg) => {
+            set_str_ptr(buf, buf_len, &msg);
+            1
+        }
+        None => {
+            set_str_ptr(buf, buf_len, "");
+            0
+        }
     }
 }
 
@@ -612,7 +669,9 @@ pub extern "C" fn fc_chop_cancel() {
 
 /// Current progress of the running single cut (0-100; 101 = idle/not started).
 /// Poll from a QTimer while fc_chop runs on a worker thread. The shell-out
-/// backend updates it from SoX's -S stderr "overall:X.XX%" output.
+/// backend derives it from the samples SoX has written (the `Out:` field of
+/// its -S status line) over the samples the cut will write; it holds at 99
+/// until the cut is finished. Parallel `fc_chop_ex` jobs do not touch it.
 #[no_mangle]
 pub extern "C" fn fc_chop_get_progress() -> u32 {
     chop::get_progress()
@@ -1350,5 +1409,58 @@ mod tests {
         );
         assert_eq!(n, 0);
         assert!(err[0] != 0, "an error message must be written");
+    }
+
+    // --- notes fitting (the 1024-byte chop result buffer) -------------------
+
+    #[test]
+    fn notes_that_fit_are_passed_through_unchanged() {
+        let t = "note: a\nverify: PASS (10 samples, bit-perfect)\nsha256(output): abc";
+        assert_eq!(fit_notes(t, 1023), t);
+        assert_eq!(fit_notes("", 1023), "");
+    }
+
+    #[test]
+    fn long_notes_keep_the_verdict_lines_at_the_end() {
+        // A long middle (a chatty tool, a long path in an error) must not
+        // push the lines the user acts on out of the buffer.
+        let mut t = String::from("note: packed .lds input — cut from an unpacked 10-bit window\n");
+        for i in 0..60 {
+            t.push_str(&format!("compressing: frame batch {i} of 60 — détails supplémentaires\n"));
+        }
+        t.push_str("verify: PASS (3200000 samples, bit-perfect) — safe to delete the source\n");
+        t.push_str("sha256(output): 4606d35ff956e674c71825b4321c55326100d0531e41b80993b4f69ce3755272");
+        assert!(t.len() > 1023);
+        let fitted = fit_notes(&t, 1023);
+        assert!(fitted.len() <= 1023, "{} bytes", fitted.len());
+        assert!(fitted.starts_with("note: packed .lds input"), "head lost: {fitted}");
+        assert!(fitted.contains("verify: PASS (3200000 samples, bit-perfect)"), "verdict lost");
+        assert!(
+            fitted.ends_with("sha256(output): 4606d35ff956e674c71825b4321c55326100d0531e41b80993b4f69ce3755272"),
+            "checksum lost"
+        );
+        assert!(fitted.contains("[…]"), "no marker where lines were dropped");
+        // The tail is whole lines: the verdict line is not cut in half.
+        assert!(fitted.contains("\nverify: PASS"));
+    }
+
+    #[test]
+    fn one_enormous_line_is_cut_at_a_character_boundary() {
+        let t = "é".repeat(2000); // 4000 bytes, no newline
+        let fitted = fit_notes(&t, 1023);
+        assert!(fitted.len() <= 1023);
+        assert!(fitted.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn sox_problem_ffi_writes_a_terminated_message_or_an_empty_string() {
+        let mut buf = [0x55 as c_char; 600];
+        let rc = fc_sox_problem(buf.as_mut_ptr(), buf.len());
+        let msg = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap();
+        // Whatever this machine has: the return code and the text agree.
+        assert_eq!(rc == 0, msg.is_empty(), "rc {rc}, message {msg:?}");
+        assert_eq!(rc == 0, fc_sox_available() == 1);
+        // A null buffer is tolerated.
+        let _ = fc_sox_problem(std::ptr::null_mut(), 0);
     }
 }

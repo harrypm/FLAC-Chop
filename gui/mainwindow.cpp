@@ -43,6 +43,7 @@
 #include <QDesktopServices>
 #include <QDateTime>
 #include <QSettings>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
@@ -399,6 +400,14 @@ MainWindow::MainWindow(QWidget* parent)
         if (pct <= 100) {
             m_progress->setValue(int(pct));
             m_progress->setFormat(tr("%p%"));
+            // CLI-->GUI load test: record every distinct value the bar was
+            // given, so the run report shows whether it actually moved.
+            if (guiTestActive()) {
+                QJsonArray seen = guiTestState()[QStringLiteral("progress_seen")].toArray();
+                if (seen.isEmpty() || seen.last().toInt() != int(pct))
+                    seen.append(int(pct));
+                guiTestState()[QStringLiteral("progress_seen")] = seen;
+            }
         }
     });
     m_cancelBtn = new QPushButton(tr("Cancel"), chopPage);
@@ -616,8 +625,16 @@ MainWindow::MainWindow(QWidget* parent)
             this, &MainWindow::onMetaSaveFinished);
     m_net = new QNetworkAccessManager(this);
 
-    if (!fc_sox_available()) {
-        m_statusLabel->setText(tr("WARNING: SoX not found (bundled or PATH) — cutting will fail."));
+    // SoX cannot be used: say exactly why ("not found" and "found, but
+    // without FLAC support" need different fixes). The same text comes back
+    // as the failure reason of any cut that needs SoX.
+    {
+        QByteArray why(600, '\0');
+        if (fc_sox_problem(why.data(), why.size()) != 0) {
+            const QString msg = QString::fromUtf8(why.constData());
+            m_statusLabel->setText(tr("WARNING: %1").arg(msg));
+            m_statusLabel->setToolTip(msg);
+        }
     }
 
     // Dev-note tooling (docs/DEV_NOTE_native_file_dialogs.md): open a file
@@ -675,6 +692,40 @@ MainWindow::MainWindow(QWidget* parent)
                 else if (deleteOpt == QByteArrayLiteral("1"))
                     m_batchTab->setDeleteAfterVerifyOption(true);
                 m_batchTab->automatedAddAndRun(files, autorun);
+            });
+        }
+    }
+
+    // The same for the Sync Edit tab: FLAC_CHOP_GUI_SYNC_FILES (";"-separated
+    // paths) builds the set; FLAC_CHOP_GUI_SYNC_FILES2 is added once those
+    // have been probed (adding to an already-probed set);
+    // FLAC_CHOP_GUI_SYNC_IN / _OUT fill the time range; FLAC_CHOP_GUI_SYNC_RUN
+    // presses Process; FLAC_CHOP_GUI_SYNC_SERIAL unticks "Parallel
+    // processing"; FLAC_CHOP_GUI_SYNC_STOP_AFTER_MS presses Stop. The run
+    // report (rows as displayed + per-job results) goes to
+    // FLAC_CHOP_GUI_TEST_OUT; FLAC_CHOP_GUI_TEST_QUIT exits afterwards.
+    {
+        const QByteArray syncFiles = qgetenv("FLAC_CHOP_GUI_SYNC_FILES");
+        if (!syncFiles.isEmpty()) {
+            const QStringList files = QString::fromLocal8Bit(syncFiles)
+                .split(QLatin1Char(';'), Qt::SkipEmptyParts);
+            const QStringList more = QString::fromLocal8Bit(qgetenv("FLAC_CHOP_GUI_SYNC_FILES2"))
+                .split(QLatin1Char(';'), Qt::SkipEmptyParts);
+            const QString inText = QString::fromLocal8Bit(qgetenv("FLAC_CHOP_GUI_SYNC_IN"));
+            const QString outText = QString::fromLocal8Bit(qgetenv("FLAC_CHOP_GUI_SYNC_OUT"));
+            const bool autorun = qEnvironmentVariableIsSet("FLAC_CHOP_GUI_SYNC_RUN");
+            const bool serial = qEnvironmentVariableIsSet("FLAC_CHOP_GUI_SYNC_SERIAL");
+            QTimer::singleShot(1500, this, [this, files, more, inText, outText, autorun, serial]() {
+                m_tabs->setCurrentWidget(m_syncEditTab);
+                if (serial)
+                    m_syncEditTab->setParallelOption(false);
+                // FLAC_CHOP_GUI_SYNC_STOP_AFTER_MS: press Stop that long
+                // after the launch (exercises the cancel path of a run).
+                bool okMs = false;
+                const int stopAfter = qEnvironmentVariableIntValue("FLAC_CHOP_GUI_SYNC_STOP_AFTER_MS", &okMs);
+                if (okMs && stopAfter >= 0)
+                    QTimer::singleShot(stopAfter, this, [this]() { m_syncEditTab->requestStop(); });
+                m_syncEditTab->automatedAddAndRun(files, more, inText, outText, autorun);
             });
         }
     }
@@ -776,8 +827,23 @@ void MainWindow::setControlsEnabled(bool enabled)
 
 void MainWindow::browse()
 {
-    if (m_probing || (m_metaWatcher && m_metaWatcher->isRunning()))
+    // The Browse button is disabled while busy, but File > Open Data... is
+    // not: say why nothing happens instead of ignoring the click — and never
+    // load over a running cut (unloadFile would clear the plan and output
+    // path the finish handler reports against; the drop handler had this
+    // guard, the menu did not).
+    if (m_probing) {
+        m_statusLabel->setText(tr("Still probing a file — wait for it to finish."));
         return;
+    }
+    if (m_metaWatcher && m_metaWatcher->isRunning()) {
+        m_statusLabel->setText(tr("A metadata save is in progress — wait for it to finish."));
+        return;
+    }
+    if (m_watcher && m_watcher->isRunning()) {
+        m_statusLabel->setText(tr("A cut is in progress — wait for it to finish before loading another file."));
+        return;
+    }
     const QString startDir = m_inPath.isEmpty() ? QDir::homePath() : QFileInfo(m_inPath).absolutePath();
     const QString fn = QFileDialog::getOpenFileName(
         this, tr("Select capture file"), startDir,
@@ -889,9 +955,12 @@ void MainWindow::loadFile(const QString& fn)
     // and new state in the GUI.
     unloadFile();
 
-    m_inPath = fn;
-    m_pathLabel->setText(QFileInfo(fn).fileName());
-    m_pathLabel->setToolTip(fn);
+    // Always work with the absolute path: a relative one (a CLI/--gui launch
+    // from the file's own folder) would otherwise travel into the output
+    // path, the tooltips and every comparison against it.
+    m_inPath = QFileInfo(fn).absoluteFilePath();
+    m_pathLabel->setText(QFileInfo(m_inPath).fileName());
+    m_pathLabel->setToolTip(QDir::toNativeSeparators(m_inPath));
 
     startProbe();
 }
@@ -915,10 +984,11 @@ void MainWindow::loadFileAndMarkers(const QString& file, double inPos, double ou
 
 void MainWindow::startProbe()
 {
-    // Run the probe off the GUI thread. For files with an unknown STREAMINFO
-    // total this scans every FLAC frame header (reading the whole file), which
-    // can take minutes on large captures — doing it on the GUI thread would
-    // freeze the window. Show a busy indicator + status while it runs.
+    // Run the probe off the GUI thread. It is normally instant (headers, or
+    // the last frame of an unfinalized capture), but a damaged file falls
+    // back to walking every FLAC frame header — the whole file, minutes on a
+    // large capture — and that must never freeze the window. Show a busy
+    // indicator + status while it runs.
     // Assumes m_inPath is already set; does NOT unload (loadFile did that, and
     // a metadata-save refresh wants to keep the current IN/OUT markers).
     m_probing = true;
@@ -926,7 +996,7 @@ void MainWindow::startProbe()
     setMetaEnabled(false);
     m_progress->setRange(0, 0); // busy indicator (no % text while busy)
     m_progress->setTextVisible(false);
-    m_statusLabel->setText(tr("Probing… (scanning frame headers if the total is unknown)"));
+    m_statusLabel->setText(tr("Probing…"));
 
     const QString path = m_inPath;
     auto fut = QtConcurrent::run([path]() -> FcProbe {
@@ -957,12 +1027,23 @@ void MainWindow::onProbeFinished()
         m_setInBtn->setEnabled(false);
         m_setOutBtn->setEnabled(false);
         m_probeIsRefresh = false;
+        // A --gui launch whose file failed to probe must not leave its
+        // --in/--out positions behind: they were applied to the NEXT file the
+        // user loaded by hand.
+        m_pendingInPos = std::numeric_limits<double>::quiet_NaN();
+        m_pendingOutPos = std::numeric_limits<double>::quiet_NaN();
+        // The Browse button was disabled for the probe; a failed load must
+        // leave the user able to pick another file.
+        m_browseBtn->setEnabled(true);
+        m_timeEdit->setEnabled(true);
         setMetaStreamInfo();
         loadMetadata();
         if (guiTestActive()) {
             guiTestState()[QStringLiteral("probe_ok")] = false;
             guiTestState()[QStringLiteral("probe_error")] =
                 QString::fromUtf8(m_probe.error);
+            // Can the user still pick another file after the failed load?
+            guiTestState()[QStringLiteral("browse_enabled")] = m_browseBtn->isEnabled();
             guiTestWrite();
             guiTestMaybeQuit();
         }
@@ -1343,7 +1424,7 @@ void MainWindow::setProbeInfo()
         else if (m_probe.total_samples_from_companion)
             tag = tr(" (companion file)");
         else if (m_probe.total_samples_scanned)
-            tag = tr(" (scanned from frames)");
+            tag = tr(" (counted from the frames — the header has no total)");
         else if (m_probe.total_samples_wraps > 0)
             tag = tr(" (wrap-corrected +%1×2³⁶, raw %2)")
                 .arg(m_probe.total_samples_wraps)
@@ -1543,6 +1624,22 @@ void MainWindow::process()
         return;
     }
 
+    // The output can never be the input: SoX truncates its output before it
+    // reads a sample, so "overwrite" here would destroy the source capture.
+    // (The core refuses it too; this is the readable version, shown before
+    // the Overwrite? prompt can invite a Yes.)
+    {
+        const QString inCanon = QFileInfo(m_inPath).canonicalFilePath();
+        const QString outCanon = QFileInfo(m_outPath).canonicalFilePath();
+        if (!inCanon.isEmpty() && inCanon == outCanon) {
+            const QString msg = tr("The output file is the input file itself. Writing the cut there would destroy the source capture — choose a different output name.");
+            m_statusLabel->setText(msg);
+            if (!guiTestActive())
+                QMessageBox::warning(this, tr("Output is the input file"), msg);
+            return;
+        }
+    }
+
     if (QFile::exists(m_outPath)) {
         auto r = QMessageBox::question(this, tr("Overwrite?"),
             tr("Output file exists:\n%1\nOverwrite?").arg(m_outPath),
@@ -1592,7 +1689,8 @@ void MainWindow::process()
     setControlsEnabled(false);
     // Wall-clock the run for the finished-time status.
     m_cutStartMSecs = QDateTime::currentMSecsSinceEpoch();
-    // Start real progress polling: SoX -S "overall:X.XX%" → fc_chop_get_progress().
+    // Start real progress polling: samples written / samples to write, from
+    // SoX's -S status line (fc_chop_get_progress(); holds at 99 until done).
     m_progress->setRange(0, 100);
     m_progress->setValue(0);
     m_progress->setFormat(tr("%p%"));
@@ -1758,9 +1856,15 @@ void MainWindow::onChopFinished()
         m_progress->setTextVisible(false);
         QString err = QString::fromUtf8(r.stderr_buf).trimmed();
         if (err.isEmpty())
-            err = tr("(no stderr) sox exit code %1").arg(r.exit_code);
-        m_statusLabel->setText(tr("FAILED (exit %1, after %2): %3")
-            .arg(r.exit_code).arg(elapsed).arg(err));
+            err = tr("no reason was reported (sox exit code %1)").arg(r.exit_code);
+        // Not every failure is SoX's (a refused output path, an unreadable
+        // source, a missing SoX): name SoX's exit code only when SoX ran and
+        // returned one.
+        const QString what = r.exit_code > 0
+            ? tr("FAILED (sox exit %1, after %2)").arg(r.exit_code).arg(elapsed)
+            : tr("FAILED (after %1)").arg(elapsed);
+        m_statusLabel->setText(what + QStringLiteral(": ") + err);
+        m_statusLabel->setToolTip(err);
         if (guiTestActive()) {
             QJsonObject run;
             run.insert(QStringLiteral("ok"), false);
@@ -1774,7 +1878,9 @@ void MainWindow::onChopFinished()
         // active) must never block on a modal box.
         if (!guiTestActive())
             QMessageBox::warning(this, tr("Cut failed"),
-                tr("sox failed (exit %1):\n%2").arg(r.exit_code).arg(err));
+                r.exit_code > 0
+                    ? tr("SoX failed (exit %1):\n%2").arg(r.exit_code).arg(err)
+                    : tr("The cut could not be made:\n%1").arg(err));
     }
 
     setControlsEnabled(true);
@@ -2063,9 +2169,13 @@ void MainWindow::setMetaStreamInfo()
         m_metaHeaderRateLabel->setText(tr("%1 Hz").arg(m_probe.header_sample_rate));
     m_metaBitsChLabel->setText(tr("%1-bit / %2 ch")
         .arg(m_probe.bits_per_sample).arg(m_probe.channels));
+    // MSPS from the resolved real rate — NOT m_probe.msps, which is only the
+    // <n>msps token of the file name and is 0 when the name has none (every
+    // .ldf / .lds / plainly-named capture read "RF, 0 MSPS").
     if (m_probe.is_rf)
         m_metaRealRateLabel->setText(tr("%1 Hz (RF, %2 MSPS)")
-            .arg(m_probe.real_rate_hz, 0, 'f', 0).arg(m_probe.msps, 0, 'f', 0));
+            .arg(m_probe.real_rate_hz, 0, 'f', 0)
+            .arg(QString::number(m_probe.real_rate_hz / 1e6, 'g', 4)));
     else
         m_metaRealRateLabel->setText(tr("%1 Hz").arg(m_probe.real_rate_hz, 0, 'f', 0));
     if (m_probe.total_samples_known)

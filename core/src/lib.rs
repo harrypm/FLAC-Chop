@@ -10,6 +10,9 @@
 //!  - [`lds`]: unpack DdD/ld-decode packed 10-bit `.lds` raw RF (the format
 //!    tbc-tools' ld-lds-converter handles) into the s16 stream the rest of
 //!    the pipeline consumes.
+//!  - [`flacseek`]: find the FLAC frame holding a given sample by bisecting
+//!    the file — independent of STREAMINFO's 36-bit `total_samples`, which
+//!    long RF captures overflow.
 //!
 //! [`ffi`] re-exports those as a plain C ABI so the Qt6 C++ GUI can link the
 //! staticlib directly.
@@ -18,6 +21,7 @@ pub mod chop;
 pub mod companions;
 pub mod enc12;
 pub mod ffi;
+pub mod flacseek;
 pub mod lds;
 pub mod msps;
 pub mod ogg;

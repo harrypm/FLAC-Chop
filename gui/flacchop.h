@@ -70,9 +70,15 @@ void fc_chop(const char* in_path, const char* out_path,
              int32_t basic_rf_filter, int32_t is_rf, FcChopResult* out);
 int fc_generate_output_path(const char* in_path, const char* out_dir,
                             const char* stem, char* out_buf, uintptr_t buf_len);
-int fc_sox_available(void);
+int fc_sox_available(void);  // 1 = a sox that starts AND handles FLAC was found
+// Why SoX cannot be used: 0 = no problem (buf = ""), 1 = problem (reason +
+// fix in buf — "not found" vs "found without FLAC support"). Appended ABI.
+int fc_sox_problem(char* buf, uintptr_t buf_len);
 void fc_chop_cancel(void);
-uint32_t fc_chop_get_progress(void); // 0-100 = running; 101 = idle
+// 0-100 = running (samples written / samples expected; holds at 99 until the
+// cut finishes); 101 = idle. Single fc_chop cuts only — fc_chop_ex jobs do
+// not report here.
+uint32_t fc_chop_get_progress(void);
 
 // Set the engine for whole-file `.lds` → FLAC conversions: 0 = auto (the GPU
 // ld-compress-ng when resolvable beside the app or on PATH, the SoX streaming

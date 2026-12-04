@@ -877,3 +877,86 @@ New `core/src/ogg.rs` (+ wiring in probe.rs / chop.rs / vorbis.rs / ffi.rs / GUI
 - Ogg FLAC metadata is read-only in the editor (cannot rewrite Ogg headers).
 - Multiplexed/chained Ogg streams: only the first logical FLAC stream is used.
 - FLAC-with-ID3v2 and `.lds` get explicit errors, not support.
+
+---
+
+## 2026-12-04 (session) — SoX + loading cleanup pass
+
+Full write-up with every command and result:
+`prompt_logs/PROMPT_sox_loading_cleanup_20261204.md`. The design points worth
+keeping in mind:
+
+### The Linux AppImage's SoX could not read FLAC on a clean machine
+Ubuntu builds SoX `--with-dyn-default`: the format handlers are separate
+plugins (`libsox_fmt_flac.so`, package `libsox-fmt-base`) that libsox loads
+with libltdl from a directory compiled into the library
+(`/usr/lib/x86_64-linux-gnu/sox`). The AppImage job copied `/usr/bin/sox` and
+let linuxdeploy bundle its DT_NEEDED libraries — the plugins are dlopen'ed, so
+they were never bundled, and there is no environment override for the path.
+Result: on any host without that package (no system SoX, a non-Debian
+distribution, a different multiarch triplet) the bundled SoX starts, answers
+`--version`, and fails every cut with `no handler for detected file type
+'flac'`. CI never saw it: the runner has the plugins installed and only
+`--version` was checked.
+
+- The AppImage now bundles the `sox` built by `deps/build-sox-static.sh`
+  (FLAC linked in, no plugin loader; libm/libgomp/libc are its only dynamic
+  libraries). That script had CRLF line endings and could not run on Linux at
+  all (`set: pipefail: invalid option name`); `.gitattributes` now pins `*.sh`
+  to LF.
+- CI runs a real cut through the packaged AppImage with every host SoX plugin
+  directory hidden behind a tmpfs and nothing on PATH.
+- The core asks every SoX candidate `--help-format flac` and skips one that
+  cannot do FLAC (a broken bundled copy falls through to a working PATH one);
+  with none left the message names the missing package.
+
+### STREAMINFO `total_samples` is not something SoX can be handed
+libFLAC refuses to seek to a sample at or past the declared total, and SoX
+turns the failed seek into end-of-file. Three kinds of capture trip that:
+36-bit wraps (anything past 2^36 samples: 57 min at 20 MSPS, 28.6 min at
+40 MSPS), MISRC's count/1000 headers that cannot be repaired in place (the
+real count does not fit the field, or the source is read-only), and
+unfinalized captures (total 0) whose last frame was cut off mid-write —
+libFLAC's first seek probe lands on the broken frame and the seek fails for
+every start > 0.
+
+`core/src/flacseek.rs` finds the frame holding a sample by bisecting the
+file: a candidate is accepted only when its header matches STREAMINFO and the
+next sequentially-numbered header follows at a distance where this frame's
+CRC-16 checks out (or the frame runs to EOF with a valid CRC-16, or — for a
+last frame followed by junk — it decodes). The cut then goes to SoX over
+stdin as `-t flac -`: a synthesized header (total = 0, MD5 cleared, the
+source's Vorbis comments) followed by the file's own bytes from that frame.
+Nothing is decoded or re-encoded. Used only where the direct read cannot
+work (cut end > declared total; or total 0 and start > 0); a cut SoX can
+reach by the header still reads the file exactly as before (same output
+hash).
+
+The same locator gives:
+- `tail_total`: the length of an unfinalized capture from its last complete
+  frame, replacing the whole-file frame-header walk as the first choice
+  (the walk stays as the fallback). It does not count a truncated last frame
+  (the walk did — by header only — so a cut "to the end" ran into it).
+- 12-bit cuts that start decoding at the cut (claxon cannot seek): both the
+  pure-Rust trim and the s16 feed.
+
+### Things that looked fine and were not
+- The progress parser searched SoX's `-S` output for `overall:`, a field no
+  SoX prints. Progress is now `Out:` samples over the expected output count
+  (`In:` is the read position within the WHOLE input and is 0 for a pipe).
+- The stdin feeders treated a closed pipe as a successful write and carried
+  on to the end of the source.
+- `verify.rs` never found the `data` chunk of an ordinary WAV (it re-skipped
+  the `fmt ` chunk it had just read), and windowed multichannel sources in
+  samples instead of frames.
+- Sync Edit's run loop captured locals of a function that had returned; the
+  `std::async` futures' destructors blocked the GUI thread until every job
+  was done.
+
+### Status
+Committed and pushed to master on 2026-12-04. Still unconfirmed: the GUI
+changes on screen (they were driven only through the offscreen harness) and
+the build.yml packaging changes on real runners. build.yml runs on PRs, `v*`
+tags and manual dispatch, not on a push to master — a push only triggers
+tests.yml. The first build.yml run after this commit is the one that proves
+the plugin-free SoX build and the clean-host AppImage check.

@@ -138,8 +138,6 @@ jobs:
             curl \
             file \
             patchelf \
-            sox \
-            libsox-fmt-all \
             libogg-dev \
             glslang-tools \
             libvulkan-dev \
@@ -176,6 +174,27 @@ jobs:
           cmake --build "$BUILD_DIR"
           test -x "$BUILD_DIR/gui/flac-chop"
 
+      - name: Cache the bundled SoX build
+        uses: actions/cache@v5
+        with:
+          path: .deps/sox-static
+          key: sox-static-linux-${{ matrix.arch }}-${{ hashFiles('deps/build-sox-static.sh') }}
+
+      - name: Build the bundled SoX (FLAC compiled in)
+        # The AppImage must carry a SoX that can read and write FLAC on its
+        # own. Ubuntu's /usr/bin/sox cannot be it: its FLAC support is a
+        # separate plugin (libsox-fmt-base) that libsox loads from
+        # /usr/lib/<triplet>/sox — a path compiled into the library. Copied
+        # into an AppImage it still starts and answers --version, but on any
+        # machine without that package every cut fails with "no handler for
+        # detected file type `flac'". deps/build-sox-static.sh builds SoX
+        # 14.4.2 with FLAC linked in and no plugin loader (~1 min, cached).
+        run: |
+          set -eux
+          bash deps/build-sox-static.sh "$PWD/.deps/sox-static"
+          test -x .deps/sox-static/bin/sox
+          .deps/sox-static/bin/sox --version
+
       - name: Verify built binary reports the release version
         run: |
           set -eux
@@ -195,7 +214,9 @@ jobs:
           set -eux
           mkdir -p AppDir/usr/bin
           cp "$BUILD_DIR/gui/flac-chop" AppDir/usr/bin/
-          cp "$(command -v sox)" AppDir/usr/bin/sox
+          # The self-contained SoX built above — never the distro's
+          # plugin-based one (see "Build the bundled SoX").
+          cp .deps/sox-static/bin/sox AppDir/usr/bin/sox
           chmod +x AppDir/usr/bin/sox
           # The copy-in ld-compress-ng CLI lands beside flac-chop in the
           # build tree (gui/CMakeLists.txt POST_BUILD copy) — bundle it the
@@ -248,6 +269,46 @@ jobs:
           OUT="$(./"$APPIMAGE_NAME" --version)"
           echo "AppImage reports: $OUT (expected: $EXPECTED)"
           [ "$OUT" = "$EXPECTED" ]
+
+      - name: Verify the AppImage cuts FLAC with no SoX on the host
+        # --version says nothing about whether the packaged app can cut: the
+        # AppImages shipped through v1.1.0 passed it and could not open a FLAC
+        # on a machine without the distro's SoX plugins. This runs a real cut
+        # through the packaged binaries with every host SoX plugin directory
+        # hidden and nothing on PATH.
+        run: |
+          set -eux
+          APPIMAGE_NAME="linux_FLAC-Chop_${{ steps.version.outputs.version }}_${{ matrix.artifact_suffix }}.AppImage"
+          ./"$APPIMAGE_NAME" --appimage-extract >/dev/null
+          BUNDLED="$PWD/squashfs-root/usr/bin/sox"
+          test -x "$BUNDLED"
+          # FLAC is compiled in: no plugin loader among its libraries, and
+          # the format is there without help from the host.
+          if ldd "$BUNDLED" | grep libltdl; then
+            echo "::error::the bundled sox loads its formats as plugins — it will not find them on a user's machine"
+            exit 1
+          fi
+          # Captured, not piped into `grep -q` (pipefail + early exit = SIGPIPE).
+          FMT="$("$BUNDLED" --help-format flac 2>&1 || true)"
+          case "$FMT" in
+            *"Format: flac"*) ;;
+            *) echo "::error::the bundled sox has no FLAC support"; exit 1 ;;
+          esac
+          WORK="$(mktemp -d)"
+          "$BUNDLED" -D -r 20000 -n -b 8 "$WORK/in_8-bit_20msps.flac" synth 2 sine 1000 vol 0.5
+          sudo unshare -m sh -c '
+            set -eu
+            for d in /usr/lib/*/sox /usr/lib/sox /usr/lib64/sox; do
+              if [ -d "$d" ]; then mount -t tmpfs none "$d"; fi
+            done
+            exec env -i HOME=/tmp PATH=/nonexistent \
+              "$1" "$2" "$3" 10000 20000 --units samples
+          ' sh "$PWD/squashfs-root/usr/bin/flac-chop" "$WORK/in_8-bit_20msps.flac" "$WORK/out.flac"
+          GOT="$("$BUNDLED" --i -s "$WORK/out.flac")"
+          echo "cut holds $GOT samples (expected 20000)"
+          [ "$GOT" = "20000" ]
+          sudo rm -rf "$WORK"
+          rm -rf squashfs-root
 
       - name: Upload Linux AppImage
         uses: actions/upload-artifact@v6
@@ -377,6 +438,13 @@ jobs:
           # Bundle SoX so users do not need a separate SoX install on PATH.
           cp "/clang64/bin/sox.exe" dist/
           test -x dist/sox.exe
+          # It must be a SoX with FLAC built in (a plugin-based build would
+          # start fine and then fail every cut on the user's machine).
+          SOX_FMT="$(dist/sox.exe --help-format flac 2>&1 || true)"
+          case "$SOX_FMT" in
+            *"Format: flac"*) ;;
+            *) echo "::error::the bundled sox.exe has no FLAC support"; exit 1 ;;
+          esac
           # The copy-in ld-compress-ng CLI (built beside flac-chop by the
           # same cmake build) — its MinGW DLL deps are bundled by the ldd
           # fixpoint step below, exactly like sox's.
@@ -670,6 +738,12 @@ jobs:
           # SoX install on PATH.
           cp "/clangarm64/bin/sox.exe" dist/
           test -x dist/sox.exe
+          # It must be a SoX with FLAC built in (see the x86_64 job).
+          SOX_FMT="$(dist/sox.exe --help-format flac 2>&1 || true)"
+          case "$SOX_FMT" in
+            *"Format: flac"*) ;;
+            *) echo "::error::the bundled sox.exe has no FLAC support"; exit 1 ;;
+          esac
           # The copy-in ld-compress-ng CLI (CPU-libFLAC backend on arm64);
           # the ldd fixpoint step below bundles its runtime DLLs.
           cp "$BUILD_DIR/gui/ld-compress-ng.exe" dist/
@@ -1029,6 +1103,12 @@ jobs:
                      | grep -E '^/opt/homebrew/|^/usr/local/' || true)
           done
           "$APP_ROOT/MacOS/sox" --version
+          # ...and it must be able to do FLAC from inside the bundle.
+          SOX_FMT="$("$APP_ROOT/MacOS/sox" --help-format flac 2>&1 || true)"
+          case "$SOX_FMT" in
+            *"Format: flac"*) ;;
+            *) echo "::error::the bundled sox has no FLAC support"; exit 1 ;;
+          esac
 
           # Bundle the copy-in ld-compress-ng CLI (Metal backend) the same
           # way as sox: into MacOS/, brew dylib deps into Frameworks/ with

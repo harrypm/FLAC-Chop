@@ -128,9 +128,18 @@ impl Default for ProbeResult {
     }
 }
 
+thread_local! {
+    /// Set while a header-only probe runs on this thread ([`probe_headers`],
+    /// the cutter's internal re-probe): its warnings were already shown by
+    /// the user-facing probe of the same file, so they are not echoed again.
+    static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Append a non-fatal warning to the result and echo it to stderr (for CLIs).
 fn add_warning(r: &mut ProbeResult, msg: &str) {
-    eprintln!("[probe] WARNING: {msg}");
+    if !QUIET.with(|q| q.get()) {
+        eprintln!("[probe] WARNING: {msg}");
+    }
     if !r.warnings.is_empty() {
         r.warnings.push_str("; ");
     }
@@ -785,6 +794,25 @@ fn parse_wav(path: &Path) -> Result<(u32, u16, u16, u64, u64), String> {
 /// WAV (fmt + data chunk), or headerless raw PCM (rate from the <n>msps
 /// filename hint only). Dispatches on the sniffed container format.
 pub fn probe(path: &Path) -> ProbeResult {
+    probe_depth(path, true)
+}
+
+/// Header-only probe, for the cutter's own use: everything [`probe`] reports
+/// from the metadata blocks (format, rate, depth, channels, the declared and
+/// the tag/wrap-corrected totals), but an UNKNOWN total stays unknown — no
+/// frame lookup, no companion search, no whole-file scan. The cut path only
+/// needs the header facts (the caller already planned the cut from a full
+/// probe), and it used to pay for a full probe up to three times per cut —
+/// on an unfinalized capture each one read the whole file. Warnings are not
+/// echoed (the full probe already showed them).
+pub fn probe_headers(path: &Path) -> ProbeResult {
+    let was = QUIET.with(|q| q.replace(true));
+    let r = probe_depth(path, false);
+    QUIET.with(|q| q.set(was));
+    r
+}
+
+fn probe_depth(path: &Path, full: bool) -> ProbeResult {
     let mut r = ProbeResult::default();
 
     // File size from stat (no read) — needed by every probe path.
@@ -823,7 +851,7 @@ pub fn probe(path: &Path) -> ProbeResult {
     }
 
     match fmt {
-        InputFormat::Flac => probe_flac(path, &mut r),
+        InputFormat::Flac => probe_flac(path, &mut r, full),
         InputFormat::OggFlac => probe_ogg_flac(path, &mut r),
         InputFormat::Wav => probe_wav(path, &mut r),
         InputFormat::U8 | InputFormat::S8 | InputFormat::U16 | InputFormat::S16 => {
@@ -938,7 +966,7 @@ fn probe_lds(path: &Path, r: &mut ProbeResult) {
 
 /// Native-FLAC probe entry: opens the file, locates the first audio frame,
 /// and hands a metadata-only claxon reader to [`probe_flac_common`].
-fn probe_flac(path: &Path, r: &mut ProbeResult) {
+fn probe_flac(path: &Path, r: &mut ProbeResult, full: bool) {
     // Handle for the claxon metadata-only reader (moved into the reader).
     let file = match File::open(path) {
         Ok(f) => f,
@@ -980,7 +1008,7 @@ fn probe_flac(path: &Path, r: &mut ProbeResult) {
             return;
         }
     };
-    probe_flac_common(path, r, reader, audio_offset, Some(off_file), None);
+    probe_flac_common(path, r, reader, audio_offset, Some(off_file), None, full);
 }
 
 /// Ogg FLAC probe entry (`.ldf` / `.oga`): parses the Ogg mapping header +
@@ -1006,14 +1034,17 @@ fn probe_ogg_flac(path: &Path, r: &mut ProbeResult) {
         }
     };
     let granule = ogg::last_granule(path, &hdr);
-    probe_flac_common(path, r, reader, hdr.audio_offset, None, granule);
+    probe_flac_common(path, r, reader, hdr.audio_offset, None, granule, true);
 }
 
 /// The shared FLAC probe body: STREAMINFO + 36-bit wrap correction + RF
 /// vorbis tags (see the module docs). Never reads audio frames unless the
-/// header total is unknown and no companion exists (frame-header scan, native
-/// FLAC only — `off_file` is `None` for Ogg FLAC, whose exact length comes
-/// from the last page's granule position, `ogg_total`).
+/// header total is unknown — then the length comes from the last complete
+/// frame ([`crate::flacseek::tail_total`], a few small reads), a companion
+/// file, or as the last resort a walk over every frame header (native FLAC
+/// only — `off_file` is `None` for Ogg FLAC, whose exact length comes from
+/// the last page's granule position, `ogg_total`). `full` = false stops
+/// before any of that (see [`probe_headers`]).
 fn probe_flac_common<R: Read>(
     path: &Path,
     r: &mut ProbeResult,
@@ -1021,6 +1052,7 @@ fn probe_flac_common<R: Read>(
     audio_offset: u64,
     mut off_file: Option<File>,
     ogg_total: Option<u64>,
+    full: bool,
 ) {
     r.audio_offset = audio_offset;
     let file_size = r.file_size;
@@ -1291,54 +1323,84 @@ fn probe_flac_common<R: Read>(
                 }
             }
         }
-    } else if !known {
+    } else if !known && full {
         // SANITY CHECK: STREAMINFO total_samples is 0/unknown ONLY when the
         // encoder could not seek back to finalize the header (a piped/streamed
         // or interrupted capture). We must NOT guess the count from the file
         // size (FLAC compression varies too much — a 70 GB file can be 58 min
         // or 1h42 depending on content).
         //
-        // First try a companion file that shares the capture base name — a
-        // sibling .log with an explicit `duration=Ns` line, or a sibling .wav
-        // header. These are finalized even when this FLAC isn't, and are exact
-        // + cheap (a few KB / a header read). Verified on Tape_12: the misrc
-        // log says duration=6120.27s and the baseband WAV agrees at 6120.82s.
-        if let Some(secs) = crate::companions::companion_duration(path) {
-            if secs > 0.0 {
-                r.total_samples = (secs * r.real_rate_hz).round() as u64;
-                r.total_samples_known = true;
-                r.total_samples_from_companion = true;
+        // 1. The last complete frame. Every frame header carries its own
+        //    position, so the stream length is the last frame's position plus
+        //    its block size — found by bisecting the file (a few dozen small
+        //    reads on a 100 GB capture, where walking every header reads the
+        //    whole file). Exact, and it stops at the last frame a decoder can
+        //    actually read: an interrupted capture's trailing partial frame is
+        //    not counted, so a cut "to the end" does not run past the audio.
+        let mut tail_failed: Option<String> = None;
+        if off_file.is_some() && audio_offset > 0 && audio_bytes > 0 {
+            match crate::flacseek::tail_total(path) {
+                Ok(total) if total > 0 => {
+                    r.total_samples = total;
+                    r.total_samples_known = true;
+                    r.total_samples_scanned = true;
+                }
+                Ok(_) => {}
+                Err(e) => tail_failed = Some(e),
             }
         }
 
-        // Fallback: scan the FLAC frame headers and sum every frame's block
-        // size for an exact count (slower — reads the whole file). Only when
-        // no companion was found. We only do this when the header total is
-        // genuinely absent; a file that HAS a header total is finalized and is
-        // handled by the wrap branch above.
+        // 2. A companion file that shares the capture base name — a sibling
+        //    .log with an explicit `duration=Ns` line, or a sibling .wav
+        //    header. Only when the frames could not be read: the companion's
+        //    duration is rounded (a log's 0.01 s is 200,000 samples at
+        //    20 MSPS), the frame count is not. Verified on Tape_12: the misrc
+        //    log says duration=6120.27s, the frames hold 6120.77s.
+        if !r.total_samples_known {
+            if let Some(secs) = crate::companions::companion_duration(path) {
+                if secs > 0.0 {
+                    r.total_samples = (secs * r.real_rate_hz).round() as u64;
+                    r.total_samples_known = true;
+                    r.total_samples_from_companion = true;
+                }
+            }
+        }
+
+        // 3. Last resort: walk the FLAC frame headers and sum every frame's
+        //    block size (reads the whole file). Only reached when the frame
+        //    lookup failed AND no companion exists.
         if let (false, true, true, Some(scan_file)) = (
-            r.total_samples_from_companion,
+            r.total_samples_known,
             audio_offset > 0,
             file_size > audio_offset,
             off_file.as_mut(),
         ) {
-            let audio_bytes = file_size - audio_offset;
+            if let Some(e) = &tail_failed {
+                add_warning(
+                    r,
+                    &format!("frame lookup failed ({e}); counting every frame header instead"),
+                );
+            }
             match count_samples_by_scanning(scan_file, audio_offset, si.min_frame_size) {
                 Ok(scanned) if scanned > 0 => {
-                    // FLAC never expands the data, so the uncompressed size of
-                    // the scanned samples must be >= the compressed payload.
-                    // If it isn't, the scan is suspect (corrupt stream / mis-
-                    // alignment) — flag it but still report the scanned count,
-                    // which comes from validated frame headers.
-                    let bytes_per_sample =
-                        u64::from(si.channels) * (u64::from(si.bits_per_sample) / 8);
-                    let uncompressed = scanned.saturating_mul(bytes_per_sample);
-                    if bytes_per_sample > 0 && uncompressed < audio_bytes {
+                    // FLAC barely expands the data (verbatim frames add a
+                    // fraction of a percent of framing), so the uncompressed
+                    // size of the scanned samples must be about >= the
+                    // compressed payload. If it is well short, the scan is
+                    // suspect (corrupt stream / misalignment) — flag it but
+                    // still report the scanned count, which comes from
+                    // validated frame headers. Exact bit depth: integer
+                    // `bps / 8` counted 12-bit as 1 byte/sample (really 1.5)
+                    // and warned on every healthy 12-bit capture.
+                    let uncompressed = u128::from(scanned) * bits_per_sample_all / 8;
+                    if bits_per_sample_all > 0
+                        && uncompressed + uncompressed / 50 < u128::from(audio_bytes)
+                    {
                         add_warning(
                             r,
                             &format!(
-                                "scanned {} samples * {}/ch-byte = {} bytes < audio payload {} bytes; scan may be misaligned",
-                                scanned, bytes_per_sample, uncompressed, audio_bytes
+                                "scanned {} samples = {} uncompressed bytes < audio payload {} bytes; scan may be misaligned",
+                                scanned, uncompressed, audio_bytes
                             ),
                         );
                     }
@@ -1996,5 +2058,96 @@ mod tests {
             assert_eq!(sniff_format(&p).unwrap(), want, "ext: {name}");
             let _ = std::fs::remove_file(&p);
         }
+    }
+
+    // --- Unfinalized captures (STREAMINFO total = 0) ------------------------
+
+    #[test]
+    fn unknown_total_is_read_from_the_last_frame_exactly() {
+        // A piped/streamed capture: the header total was never written. The
+        // length comes from the last complete frame — exact, including the
+        // short final frame — and the probe is not RF-tag or companion based.
+        use crate::flacseek::testutil::{build, write_temp, Spec};
+        let total = 700 * 4096 + 321;
+        let mut spec = Spec::fixed(total, 4096);
+        spec.declared = 0;
+        let (bytes, _) = build(&spec);
+        let p = write_temp("fc_probe_unfinalized", &bytes);
+        let r = probe(&p);
+        assert!(r.ok, "{}", r.error);
+        assert_eq!(r.declared_total_samples, 0);
+        assert!(r.total_samples_known);
+        assert_eq!(r.total_samples, total);
+        assert!(r.total_samples_scanned && !r.total_samples_from_companion);
+        assert!(r.warnings.is_empty(), "{}", r.warnings);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn interrupted_capture_stops_at_the_last_complete_frame() {
+        // Killed mid-write: the final frame is cut off. No decoder can read
+        // it, so it must not be part of the cuttable length.
+        use crate::flacseek::testutil::{build, write_temp, Spec};
+        fn fill(i: u64) -> u8 {
+            (i.wrapping_mul(2246822519) >> 5) as u8
+        }
+        let mut spec = Spec::fixed(120 * 4096, 4096);
+        spec.declared = 0;
+        spec.verbatim = Some(fill);
+        let (bytes, offsets) = build(&spec);
+        let p = write_temp("fc_probe_interrupted", &bytes[..offsets[119] as usize + 900]);
+        let r = probe(&p);
+        assert!(r.ok, "{}", r.error);
+        assert_eq!(r.total_samples, 119 * 4096);
+        assert!(r.total_samples_known && r.total_samples_scanned);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn header_only_probe_reports_the_header_and_leaves_unknown_unknown() {
+        // The cutter's internal probe: same header facts, no length lookup.
+        use crate::flacseek::testutil::{build, write_temp, Spec};
+        let mut spec = Spec::fixed(50 * 4096, 4096);
+        spec.declared = 0;
+        let (bytes, _) = build(&spec);
+        let p = write_temp("fc_probe_headers", &bytes);
+        let h = probe_headers(&p);
+        assert!(h.ok, "{}", h.error);
+        assert_eq!(h.format, InputFormat::Flac);
+        assert_eq!((h.header_sample_rate, h.bits_per_sample, h.channels), (20_000, 8, 1));
+        assert!(h.is_rf && (h.real_rate_hz - 20_000_000.0).abs() < 1e-6);
+        assert!(!h.total_samples_known && !h.total_samples_scanned);
+        // A finalized file reads identically through both.
+        let (bytes, _) = build(&Spec::fixed(50 * 4096, 4096));
+        std::fs::write(&p, &bytes).unwrap();
+        let (full, hdr) = (probe(&p), probe_headers(&p));
+        assert_eq!(full.total_samples, 50 * 4096);
+        assert_eq!(hdr.total_samples, full.total_samples);
+        assert_eq!(hdr.total_samples_known, full.total_samples_known);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn wrapped_total_with_an_rf_tag_reports_the_real_length() {
+        // > 2^36 samples: STREAMINFO holds the wrapped value, the RF tag the
+        // real one. (Constant frames keep 70 billion samples to ~13 MB.)
+        use crate::flacseek::testutil::{build, write_temp, Spec};
+        let total: u64 = FLAC_TOTAL_SAMPLES_FIELD_MOD + 1_500_000_000;
+        let mut spec = Spec::fixed(total, 65_535);
+        spec.declared = total; // the builder masks it to 36 bits
+        spec.comments = Some(vec![
+            format!("RF_TOTAL_SAMPLES={total}"),
+            "RF_SAMPLE_RATE=20000000".to_string(),
+        ]);
+        let (bytes, _) = build(&spec);
+        let p = write_temp("fc_probe_wrapped", &bytes);
+        let r = probe(&p);
+        assert!(r.ok, "{}", r.error);
+        assert_eq!(r.declared_total_samples, 1_500_000_000);
+        assert_eq!(r.total_samples, total);
+        assert!(r.total_samples_from_vorbis);
+        // The frames agree with the tag.
+        assert_eq!(crate::flacseek::tail_total(&p).unwrap(), total);
+        let _ = std::fs::remove_file(&p);
     }
 }

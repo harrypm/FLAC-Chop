@@ -75,7 +75,11 @@ fn main() {
     if r.ok {
         println!("ok: wrote {}", out_path);
     } else {
-        eprintln!("sox failed (exit {}): {}", r.exit_code, r.stderr);
+        if r.exit_code > 0 {
+            eprintln!("cut failed (sox exit {}): {}", r.exit_code, r.stderr);
+        } else {
+            eprintln!("cut failed: {}", r.stderr);
+        }
         std::process::exit(1);
     }
 }

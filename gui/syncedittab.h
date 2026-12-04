@@ -63,6 +63,10 @@ signals:
     void statusChanged(int row, const QString& text);
 };
 
+// One sync run's whole state (jobs, futures, cancel flags, counters), owned
+// on the heap for exactly as long as the run lasts. Defined in the .cpp.
+struct SyncRun;
+
 class SyncEditTab : public QWidget {
     Q_OBJECT
 
@@ -74,6 +78,21 @@ public:
     int addInputFiles(const QStringList& files);
 
     bool isBusy() const { return m_running; }
+
+    // CLI-->GUI load testing (the Batch tab's automation model, see
+    // MainWindow's FLAC_CHOP_GUI_SYNC_* hook): add `files`, wait for their
+    // probes, optionally add `moreFiles` (the "add to an already-probed set"
+    // case), set the IN/OUT boxes and — with `autorun` — press Process. Every
+    // sync run writes a JSON report (rows as displayed + per-job results) to
+    // FLAC_CHOP_GUI_TEST_OUT when that is set, and FLAC_CHOP_GUI_TEST_QUIT
+    // exits the app after it.
+    void automatedAddAndRun(const QStringList& files, const QStringList& moreFiles,
+                            const QString& inText, const QString& outText,
+                            bool autorun);
+    // Set the "Parallel processing" option exactly like a user click.
+    void setParallelOption(bool on);
+    // Press Stop (automation: FLAC_CHOP_GUI_SYNC_STOP_AFTER_MS).
+    void requestStop() { stopProcess(); }
 
 private slots:
     void addFilesDialog();
@@ -95,7 +114,12 @@ private:
     int rowForInput(const QString& input) const;
     void setControlsEnabled(bool enabled);
     QString queuedFileKey(const QString& input) const;
-    void startProbe(int row);
+    void startProbe(const QString& input);
+    void renderRow(int row);
+    void pumpRun();
+    void finishRun();
+    void writeAutomationReport(const QString& summary);
+    void automationStep();
     void refreshPreview();
     static bool parseHms(const QString& s, double& outSec);
 
@@ -106,12 +130,18 @@ private:
 
     // --- probe state ---
     int m_probingCount = 0;              // > 0 while probes are in flight
-    QHash<QString, int> m_probeRowOfKey; // key -> row (for probe callback)
 
     // --- run state ---
     bool m_running = false;
-    std::atomic<bool> m_stopRequested{false};
-    std::vector<std::unique_ptr<std::atomic<int>>> m_cancelFlags;
+    bool m_stopRequested = false;        // GUI thread only
+    std::shared_ptr<SyncRun> m_run;      // the run in flight (null when idle)
+
+    // --- automation (FLAC_CHOP_GUI_SYNC_*; inert unless armed) ---
+    bool m_autoArmed = false;
+    bool m_autoRun = false;
+    QStringList m_autoMoreFiles;
+    QString m_autoIn;
+    QString m_autoOut;
 
     // --- widgets ---
     QTableWidget* m_queue = nullptr;
