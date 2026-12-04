@@ -19,7 +19,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-14, windows-2022]
+        # macos-14 images are retired (2026-12-04: "The configuration
+        # 'macos-14-arm64-us-default' is not supported"); build.yml already
+        # packages on macos-15.
+        os: [ubuntu-22.04, macos-15, windows-2022]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout

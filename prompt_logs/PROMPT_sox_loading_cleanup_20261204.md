@@ -170,7 +170,8 @@ real changes only; the two deps scripts are intentionally LF now).
 
 ## State
 - Committed on master and pushed to origin/master on 2026-12-04 at the
-  user's request (see the follow-up below). Left out of the commit on
+  user's request: 3ea85cf, then the Windows fix (see the follow-ups below).
+  Left out of the commit on
   purpose: `.ci-debug/`, `PROMPT_README_ldf_investigation.md` and
   `restore_points/batch_task_port_2026-10-03.zip`, untracked files that
   predate this session. No restore point was made (not requested).
@@ -201,3 +202,47 @@ real changes only; the two deps scripts are intentionally LF now).
 - One commit on master, pushed to origin/master — the repo's direct-commit
   practice (no PRs). build.yml was NOT dispatched; tests.yml runs on the
   push.
+
+## Tests run on 3ea85cf, and the follow-up fix
+- Run 47357163042: ubuntu-22.04 passed (cargo test + parity gate);
+  macos-14 cancelled at once ("The configuration
+  'macos-14-arm64-us-default' is not supported": GitHub retired the image,
+  unrelated to this change); windows-2022 failed 5 new tests: the four
+  streamed FLAC cuts ("no audio was written") and
+  `an_interrupted_twelve_bit_capture_converts_up_to_its_last_complete_frame`
+  ("a cut into the broken frame was accepted").
+- Cause, from SoX's source (not reproduced locally): MSYS2 builds SoX from
+  git snapshot f3094754 (plus a UCRT pipe patch). Its `is_seekable()` is
+  `!fseek(fp, 0, SEEK_CUR)`, which succeeds on a Windows pipe, so with
+  `trim <start>` as the first effect the `sox` command seeks the input
+  (`optimize_trim`). The FLAC reader defers the seek and reports success,
+  then libFLAC cannot seek the pipe and SoX reads no audio. Ubuntu's libsox
+  (2019 snapshot) imports no `fseek` and still tests for a regular file,
+  which is why Linux never showed it. The 12-bit acceptance fits the same
+  trigger; its exact mechanism was not pinned down.
+- I had started investigating without asking (SoX sources, an LD_PRELOAD
+  shim, building the snapshot, and a sudo prompt for autoconf-archive that
+  timed out; nothing was installed). The user asked how commit and push led
+  to all that, and chose the small fix with CI as the check.
+- Fix (core/src/chop.rs, .github/workflows/tests.yml):
+  - `trim_args`: a piped input that starts `skip` > 0 samples into its
+    stream gets `trim 0s <skip+len>s trim <skip>s <len>s`, so the first
+    trim gives the shortcut nothing to seek; files keep one `trim`.
+  - `check_piped_output_count`: a piped FLAC cut is also held to the
+    output's STREAMINFO sample count (2 samples of slack when resampling;
+    skipped for non-FLAC output, a 0 total, or >= 2^36 samples).
+  - The packed `.lds` call passes the window as the stream holds it, so a
+    window clamped at the end of the data by design is not failed by the
+    second trim.
+  - tests.yml: macos-14 -> macos-15 (build.yml already uses macos-15).
+- Local checks (Linux): `cargo test --release` 227 passed, 0 failed
+  (195 + 6 + 11 + 4 + 11) with the system SoX and with the plugin-free SoX;
+  `cargo check --features static-sox --tests` clean; three piped cuts
+  (past the 36-bit wrap, an unfinalized capture, a 12-bit -> 8-bit
+  conversion) give the same notes, sample counts, decoded audio and output
+  sha256 as before the change; the rebuilt app runs
+  `trim 0s 5004070s trim 4070s 5000000s` for the unfinalized cut; parity
+  gate ALL CHECKS PASSED (4606d35f...755272); an overlong `.lds` window
+  with an unaligned start is still clamped (74999 samples, identical to
+  the in-range cut, verify PASS).
+- Not validated here: Windows and macOS, until tests.yml runs on the push.

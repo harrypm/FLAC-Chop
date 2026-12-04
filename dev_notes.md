@@ -953,8 +953,26 @@ The same locator gives:
   `std::async` futures' destructors blocked the GUI thread until every job
   was done.
 
+### SoX on Windows takes a pipe for seekable
+The first Tests run on the push (3ea85cf) failed 5 of the new tests on
+Windows: every streamed FLAC cut came out empty, and a 12-bit cut that ran
+out of input was accepted. MSYS2 builds SoX from a git snapshot (f3094754)
+whose `is_seekable()` is `!fseek(fp, 0, SEEK_CUR)`, and that succeeds on a
+Windows pipe. When `trim` is the first effect and starts past 0, the `sox`
+command then seeks the input instead of reading up to the start; the FLAC
+reader accepts the seek and the decoder cannot carry it out on a pipe, so
+no audio comes back. Ubuntu's libsox (a 2019 snapshot) still checks for a
+regular file, which is why Linux never showed it. Piped inputs now get
+`trim 0s <skip+len>s trim <skip>s <len>s` (nothing for the shortcut to
+seek), and a piped FLAC cut is also checked against the output's sample
+count rather than only SoX's warning text. Found by CI only; not reproduced
+locally (it needs that SoX build).
+
 ### Status
-Committed and pushed to master on 2026-12-04. Still unconfirmed: the GUI
+Committed and pushed to master on 2026-12-04 (3ea85cf); the Windows fix
+above and the tests.yml move from the retired macos-14 runner to macos-15
+followed in the next commit, verified on Linux only when written. Still
+unconfirmed: the GUI
 changes on screen (they were driven only through the offscreen harness) and
 the build.yml packaging changes on real runners. build.yml runs on PRs, `v*`
 tags and manual dispatch, not on a push to master — a push only triggers

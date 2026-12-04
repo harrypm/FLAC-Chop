@@ -1241,6 +1241,30 @@ fn chop_native_input(
 }
 
 #[cfg(not(feature = "static-sox"))]
+/// The `trim` effect(s) for a cut that starts `skip` samples into the stream
+/// SoX reads and keeps `len` samples.
+///
+/// The `sox` command has a shortcut: when `trim` is its first effect and the
+/// start is not 0, it seeks the input to the start instead of reading up to
+/// it, whenever it takes the input for seekable. SoX's git snapshot (what
+/// MSYS2 builds, so what the Windows bundle runs) takes an input for
+/// seekable when `fseek(fp, 0, SEEK_CUR)` succeeds, and on Windows that
+/// succeeds on a pipe. Seeking the pipe then fails: on the Windows CI runner
+/// every streamed FLAC cut came out empty, and a 12-bit cut that ran out of
+/// input was accepted. So a piped input gets a first `trim` that starts at
+/// 0 (nothing for the shortcut to act on) and the skip in a second `trim`,
+/// which SoX carries out by reading. A file keeps the single `trim` and the
+/// seek.
+fn trim_args(piped: bool, skip: u64, len: u64) -> Vec<String> {
+    let mut args = Vec::with_capacity(6);
+    if piped && skip > 0 {
+        args.extend(["trim".to_string(), "0s".to_string(), format!("{}s", skip.saturating_add(len))]);
+    }
+    args.extend(["trim".to_string(), format!("{skip}s"), format!("{len}s")]);
+    args
+}
+
+#[cfg(not(feature = "static-sox"))]
 /// [`chop_native_input`] plus a caller-provided stdin feed: `ext_feed` is
 /// (input args that precede the stdin "-" input, the feeder). The packed-`.lds`
 /// streaming path uses it — the unpacked window flows straight into SoX.
@@ -1256,7 +1280,6 @@ fn chop_native_input_ex(
     // tag rewrite (the GUI's pre-conversion metadata rows).
     extra_comments: &[String],
 ) -> ChopResult {
-    let len = format!("{}s", length_samples);
     // 6-bit is emulated on a 6-bit grid in an 8-bit FLAC container via a
     // pure bit-shift requantization (no dither — MISRC-style capture math).
     // SoX has no mid-chain quantizer, so this needs two passes: pass 1
@@ -1555,7 +1578,8 @@ fn chop_native_input_ex(
             },
         },
     };
-    let start = format!("{}s", start_samples - stream_first);
+    // Where the cut starts inside the stream SoX reads (see `trim_args`).
+    let skip = start_samples - stream_first;
 
     // The samples this cut will write, for the progress bar: the cut length,
     // scaled by the rate change when one is requested (the stream rate SoX
@@ -1648,7 +1672,7 @@ fn chop_native_input_ex(
         PathBuf::from(out_path)
     };
     cmd.arg(&out_target);
-    cmd.arg("trim").arg(&start).arg(&len);
+    cmd.args(trim_args(sox_input == "-", skip, length_samples));
 
     if let Some(rate) = opts.output_rate_hz {
         if rate > 0 && opts.basic_rf_filter {
@@ -1748,7 +1772,18 @@ fn chop_native_input_ex(
     }
 
     if r.ok {
-        if let Err(msg) = validate_cut_output(out_path, &r.stderr, fed_from_flac) {
+        // A piped FLAC source is also held to its sample count (see
+        // `check_piped_output_count`); a resampled cut may round by a
+        // sample or two.
+        let slack = if opts.output_rate_hz.is_some_and(|r| r > 0) { 2 } else { 0 };
+        let verdict = validate_cut_output(out_path, &r.stderr, fed_from_flac).and_then(|()| {
+            if fed_from_flac {
+                check_piped_output_count(out_path, expected_out, slack, &r.stderr)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(msg) = verdict {
             r.ok = false;
             r.exit_code = -1;
             r.stderr = if feed_trouble.is_empty() {
@@ -2639,7 +2674,11 @@ fn chop_lds_input(
             "-", // the input is the unpacked stdin stream
             out_path,
             plan.skip, // the leading group-mates the inner trim drops
-            length_samples,
+            // The window as the stream holds it (clamped at the last whole
+            // group). With the skip in a second `trim` (see `trim_args`),
+            // asking for more would read as "audio shorter than expected"
+            // and fail a window that is clamped by design.
+            plan.samples - plan.skip,
             inner,
             cancel,
             Some((in_args, feed)),
@@ -3188,6 +3227,45 @@ fn validate_cut_output(out_path: &str, stderr: &str, piped_flac: bool) -> Result
         };
         return Err(format!(
             "no audio was written ({len}-byte output) — the cut window lies past the real end of the stream, or the input's header total is unreliable{said}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "static-sox"))]
+/// Hold a cut from a FLAC source that SoX read through a pipe (the 12-bit
+/// decode, the frame stream) to its sample count. What SoX says about a
+/// window it could not finish is not enough on its own: on the Windows CI
+/// runner a 12-bit cut that ran out of input came back with exit 0 and no
+/// "not reached" warning. The count is the output's STREAMINFO total, which
+/// SoX fills in when it closes the (seekable) output file.
+///
+/// `expected`: the samples the cut should hold, scaled by any rate change;
+/// `slack`: how far a resampled cut may round away from it. Skipped when
+/// the header cannot say: a non-FLAC output, a total of 0, or a cut of
+/// 2^36 samples or more (the field wraps).
+fn check_piped_output_count(
+    out_path: &str,
+    expected: u64,
+    slack: u64,
+    stderr: &str,
+) -> Result<(), String> {
+    if expected == 0 || expected >= 1u64 << 36 {
+        return Ok(());
+    }
+    let p = probe::probe_headers(Path::new(out_path));
+    if !p.ok || p.format != InputFormat::Flac || p.declared_total_samples == 0 {
+        return Ok(());
+    }
+    let got = p.declared_total_samples;
+    if got.saturating_add(slack) < expected {
+        let said = if stderr.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\n{stderr}")
+        };
+        return Err(format!(
+            "the audio ended before the cut was complete ({got} of {expected} samples were written), so the cut would have been shorter than asked for and was rejected — the file holds less audio than its header or tags declare, or the cut runs past the real end of the stream.{said}"
         ));
     }
     Ok(())
@@ -3956,6 +4034,43 @@ mod tests {
         let mut src = std::io::Cursor::new(vec![7u8; 12345]);
         let mut all: Vec<u8> = Vec::new();
         assert_eq!(pump_bytes(&mut src, &mut all, "test").unwrap(), 12345);
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn a_piped_input_never_hands_sox_a_trim_it_would_seek() {
+        // A file keeps the single trim: SoX seeks it.
+        assert_eq!(trim_args(false, 1234, 50), ["trim", "1234s", "50s"]);
+        // A pipe: the first trim starts at 0, the skip is read in the second.
+        assert_eq!(
+            trim_args(true, 1234, 50),
+            ["trim", "0s", "1284s", "trim", "1234s", "50s"]
+        );
+        // Nothing to skip: one trim from 0 (the shortcut ignores a 0 start).
+        assert_eq!(trim_args(true, 0, 50), ["trim", "0s", "50s"]);
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn a_piped_flac_cut_is_held_to_its_sample_count() {
+        use crate::flacseek::testutil::{build, Spec};
+        let dir = std::env::temp_dir().join(format!("fc_count-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("out.flac");
+        std::fs::write(&out, build(&Spec::fixed(10_000, 4096)).0).unwrap();
+        let o = out.to_str().unwrap();
+        assert!(check_piped_output_count(o, 10_000, 0, "").is_ok());
+        let e = check_piped_output_count(o, 10_005, 0, "sox WARN x").unwrap_err();
+        assert!(e.contains("audio ended before the cut was complete"), "{e}");
+        assert!(e.contains("10000 of 10005") && e.contains("sox WARN x"), "{e}");
+        // A resampled cut may round by a sample or two.
+        assert!(check_piped_output_count(o, 10_002, 2, "").is_ok());
+        // Nothing to compare against: not FLAC, or more than the field holds.
+        let junk = dir.join("junk.flac");
+        std::fs::write(&junk, b"not a flac file").unwrap();
+        assert!(check_piped_output_count(junk.to_str().unwrap(), 10_005, 0, "").is_ok());
+        assert!(check_piped_output_count(o, 1u64 << 36, 0, "").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // --- the output can never be the input; failed cuts leave nothing ------
