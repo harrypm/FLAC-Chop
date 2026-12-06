@@ -130,7 +130,9 @@ if(WIN32)
     # linking a Rust staticlib. ntdll supplies the NT Native API entry points
     # (NtReadFile/NtCreateFile/NtOpenFile/NtWriteFile/RtlNtStatusToDosError/...)
     # that newer Rust std (>= ~1.75 gnu target) calls for async I/O/stdin.
-    target_link_libraries(flac-chop PRIVATE ws2_32 advapi32 userenv bcrypt ntdll)
+    # synchronization supplies WaitOnAddress/WakeByAddressSingle/WakeByAddressAll,
+    # which Rust 1.100's std futex (Mutex/RwLock/Condvar) links directly.
+    target_link_libraries(flac-chop PRIVATE ws2_32 advapi32 userenv bcrypt ntdll synchronization)
     # Static libsox (SoX 14.4.2) references OpenMP (GOMP_*/omp_*) symbols from
     # its effects/dsp code; supply libgomp on the final link. Only needed for
     # the in-process static-sox build (MinGW gcc); the shared-sox arm64 build

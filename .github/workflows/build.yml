@@ -1102,6 +1102,12 @@ jobs:
                      | awk 'NR>1 {print $1}' \
                      | grep -E '^/opt/homebrew/|^/usr/local/' || true)
           done
+          # install_name_tool invalidates the code signatures ("changes being
+          # made to the file will invalidate the code signature"). With SIP on
+          # (every real Mac) arm64 macOS then SIGKILLs the binary (exit 137),
+          # so ad-hoc re-sign before running it. The bundle is signed again
+          # below; this only makes the checks here behave like a real Mac.
+          codesign --force --sign - "$APP_ROOT/MacOS/sox" "$APP_ROOT/Frameworks/"*.dylib
           "$APP_ROOT/MacOS/sox" --version
           # ...and it must be able to do FLAC from inside the bundle.
           SOX_FMT="$("$APP_ROOT/MacOS/sox" --help-format flac 2>&1 || true)"
@@ -1145,6 +1151,12 @@ jobs:
                      | awk 'NR>1 {print $1}' \
                      | grep -E '^/opt/homebrew/|^/usr/local/' || true)
           done
+          # Same as sox above: re-sign what install_name_tool touched (and the
+          # main exe macdeployqt rewrote, run by the version check below).
+          codesign --force --sign - "$APP_ROOT/MacOS/ld-compress-ng" "$APP_ROOT/Frameworks/"*.dylib
+          if [ -f "$APP_ROOT/MacOS/FLAC-Chop" ]; then
+            codesign --force --sign - "$APP_ROOT/MacOS/FLAC-Chop"
+          fi
           "$APP_ROOT/MacOS/ld-compress-ng" --version
 
           echo "$BUILD_VERSION" > dist/BUILD_VERSION.txt
