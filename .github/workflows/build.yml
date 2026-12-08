@@ -1700,14 +1700,63 @@ jobs:
             esac
           done < <(git log --no-merges --format='%H%x09%s' "$RANGE")
 
+          # Downloads table for the top of the notes: one row per platform,
+          # each link going straight to the file. A link is only written for
+          # a file this run really produced (the artifacts downloaded above),
+          # so the table cannot point at something that is not attached to
+          # the release.
+          ASSET_BASE="https://github.com/${{ github.repository }}/releases/download/${TAG}"
+          asset_links() {
+            # args: "Label|file name" ...  ->  [Label](url) · [Label](url)
+            local out="" pair label file
+            for pair in "$@"; do
+              label="${pair%%|*}"
+              file="${pair#*|}"
+              if [ -n "$(find release-assets -type f -name "$file" -print -quit)" ]; then
+                out="${out:+$out · }[${label}](${ASSET_BASE}/${file})"
+              fi
+            done
+            printf '%s' "$out"
+          }
+          table_row() {
+            # args: platform, "runs on" text, then asset_links arguments
+            local platform="$1" runs_on="$2" links
+            shift 2
+            links="$(asset_links "$@")"
+            if [ -n "$links" ]; then
+              printf '| **%s** | %s | %s |\n' "$platform" "$links" "$runs_on"
+            fi
+          }
+          LINUX_RUNS_ON='AppImage: any distribution with glibc 2.35 or newer (Fedora, Arch, openSUSE, …)<br>.deb: Debian 12+, Ubuntu 22.04+, Mint 21+'
+          download_rows="$(
+            table_row 'Windows x86_64' '64-bit Intel / AMD PCs' \
+              "Installer|windows_FLAC-Chop_${TAG}_x86_64_installer.exe" \
+              "Portable .zip|windows_FLAC-Chop_${TAG}_x86_64_portable.zip"
+            table_row 'Windows ARM64' 'Windows on ARM PCs' \
+              "Installer|windows_FLAC-Chop_${TAG}_arm64_installer.exe" \
+              "Portable .zip|windows_FLAC-Chop_${TAG}_arm64_portable.zip"
+            table_row 'macOS' 'Apple Silicon and Intel Macs (universal)' \
+              "DMG|macos_FLAC-Chop_${TAG}_universal.dmg"
+            table_row 'Linux x86_64' "$LINUX_RUNS_ON" \
+              "AppImage|linux_FLAC-Chop_${TAG}_x86.AppImage" \
+              ".deb|linux_FLAC-Chop_${TAG}_x86.deb"
+            table_row 'Linux ARM64' "$LINUX_RUNS_ON" \
+              "AppImage|linux_FLAC-Chop_${TAG}_arm64.AppImage" \
+              ".deb|linux_FLAC-Chop_${TAG}_arm64.deb"
+          )"
+
           {
+            if [ -n "$download_rows" ]; then
+              echo '## Downloads'
+              echo
+              echo '| Platform | Download | Runs on |'
+              echo '|:--|:--|:--|'
+              printf '%s\n' "$download_rows"
+              echo
+            fi
             echo '> [!NOTE]'
-            echo '> Published release artifacts are self-contained builds with bundled'
-            echo '> SoX and required runtime dependencies — no separate SoX install needed.'
-            echo '>'
-            echo '> **Linux:** the `.AppImage` runs on any distribution with glibc 2.35 or newer'
-            echo '> (Fedora, Arch, openSUSE, Debian 12+, Ubuntu 22.04+, …). The `.deb` is the same'
-            echo '> build packaged for Debian 12+, Ubuntu 22.04+ and Mint 21+.'
+            echo '> Every build is self-contained: SoX and the runtime libraries it needs are'
+            echo '> bundled — no separate SoX install needed.'
             echo
             # printf '%b' (never a bare variable format): a bullet string
             # starts with "- ", which printf would parse as an option.
