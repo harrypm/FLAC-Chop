@@ -4,9 +4,9 @@ This is a **direct copy-in** of [ld-compress-ng](https://github.com/JoeyLemur/ld
 (not vendored, not a submodule, not cloned at build time) so FLAC-Chop builds
 the whole accelerated-conversion stack from one repo — including CI.
 
-- **Upstream base commit**: `7a60555` ("Harden Vulkan teardown and GPU test
-  scheduling", origin/main of JoeyLemur/ld-compress-ng at copy time,
-  2026-10-11).
+- **Upstream base commit**: `2e0ca2e` (tag `v1.4.0`, "Prepare v1.4.0
+  release", origin/main of JoeyLemur/ld-compress-ng at re-sync time,
+  2026-12-08). Previous base: `7a60555` (2026-10-11).
 - **Local deltas the snapshot carries** (uncommitted upstream at copy time —
   the Windows/MSYS2 port, needed for the MinGW64 CI + local builds):
   - `src/main.cpp`: `BlockTerminationSignals` no-op on Windows (no
@@ -14,7 +14,9 @@ the whole accelerated-conversion stack from one repo — including CI.
     (SIGINT/SIGTERM/SIGBREAK), and `rename_no_replace` via `MoveFileExW`
     WITHOUT `MOVEFILE_REPLACE_EXISTING` (Windows' native atomic no-replace
     rename; `ERROR_ALREADY_EXISTS` → `EEXIST`); the POSIX `link()` fallback
-    is gated non-Windows.
+    in `try_publish_no_replace` is gated non-Windows (returns `ENOSYS`
+    there, so v1.4.0's early publication probe reports "does not support
+    atomic no-overwrite publication" instead of calling `link()`).
   - `CMakeLists.txt`: `test_cli` (fork/wait supervision) gated to
     non-Windows.
   - `src/main.cpp`: explicit `#include <algorithm>` for `std::sort`

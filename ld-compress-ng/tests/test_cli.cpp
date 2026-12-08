@@ -640,7 +640,7 @@ void test_cli(const std::filesystem::path& exe)
         "help output did not mention --version");
 
     run_ok(shell_quote(exe) + " --version > " + shell_quote(version_output));
-    require(read_file(version_output) == "ld-compress-ng 1.3.1\n",
+    require(read_file(version_output) == "ld-compress-ng 1.4.0\n",
         "version output did not match project version");
 
     run_ok(shell_quote(exe) + " convert --unpack " + shell_quote(lds) + " " + shell_quote(pcm));
@@ -906,6 +906,29 @@ void test_cli(const std::filesystem::path& exe)
     require(read_file(native_fixed_stats_out) == fixture, "native-fixed --stats round trip changed LDS bytes");
     require(read_file(native_fixed_stats) == read_file(native_fixed),
         "native-fixed --stats output differed from normal output");
+    const auto native_fixed_fast = temp_dir / "fixture.native-fixed-fast.ldf";
+    run_ok(shell_quote(exe) +
+        " compress --backend native-fixed --analysis-profile order-guess-mean-estimate-rice " +
+        shell_quote(lds) + " " + shell_quote(native_fixed_fast));
+    run_ok(shell_quote(exe) + " verify --source " + shell_quote(lds) + " " +
+        shell_quote(native_fixed_fast));
+    require(read_file(native_fixed_fast) != read_file(native_fixed),
+        "native-fixed fast profile produced the exact-profile fixture output");
+    const auto bad_analysis_profile = temp_dir / "fixture.bad-analysis-profile.ldf";
+    run_fails_with_stderr(
+        shell_quote(exe) + " compress --backend native-fixed --analysis-profile invalid " +
+            shell_quote(lds) + " " + shell_quote(bad_analysis_profile),
+        command_stderr,
+        "unknown analysis profile: invalid");
+    for (const auto* backend : {"cpu", "native-verbatim"}) {
+        run_fails_with_stderr(
+            shell_quote(exe) + " compress --backend " + backend + " --analysis-profile exact " +
+                shell_quote(lds) + " " + shell_quote(bad_analysis_profile),
+            command_stderr,
+            "--analysis-profile is supported only by predictive native FLAC backends");
+    }
+    require(!std::filesystem::exists(bad_analysis_profile),
+        "analysis profile rejection wrote output");
     run_ok(shell_quote(exe) + " compress --backend native-fixed --frame-samples 2048 --lpc-order 12 --lpc-precision 12 --rice-partition-order 5 " + shell_quote(lds) + " " + shell_quote(native_fixed_tuned));
     run_ok(shell_quote(exe) + " decompress " + shell_quote(native_fixed_tuned) + " " + shell_quote(native_fixed_tuned_out));
     require(read_file(native_fixed_tuned_out) == fixture, "tuned native-fixed FLAC round trip changed LDS bytes");
@@ -1146,6 +1169,19 @@ void test_cli(const std::filesystem::path& exe)
         run_ok(shell_quote(exe) + " verify --source " + shell_quote(lds) + " " + shell_quote(metal_output));
         run_ok(shell_quote(exe) + " decompress " + shell_quote(metal_output) + " " + shell_quote(metal_output_out));
         require(read_file(metal_output_out) == fixture, "Metal FLAC round trip changed LDS bytes");
+        const auto metal_fast = temp_dir / "fixture.metal-fast.ldf";
+        run_ok(shell_quote(exe) +
+            " compress --backend metal --analysis-profile order-guess-mean-estimate-rice" +
+            metal_device_arg + " " + shell_quote(lds) + " " + shell_quote(metal_fast));
+        run_ok(shell_quote(exe) + " verify --source " + shell_quote(lds) + " " +
+            shell_quote(metal_fast));
+        require(read_file(metal_output) == read_file(metal_fast),
+            "default Metal compression did not match the explicit fast profile");
+        const auto metal_exact = temp_dir / "fixture.metal-exact.ldf";
+        run_ok(shell_quote(exe) + " compress --backend metal --analysis-profile exact" +
+            metal_device_arg + " " + shell_quote(lds) + " " + shell_quote(metal_exact));
+        run_ok(shell_quote(exe) + " verify --source " + shell_quote(lds) + " " +
+            shell_quote(metal_exact));
         const auto metal_progress_text = run_ok_with_stderr(
             shell_quote(exe) + " compress --backend metal --progress" + metal_device_arg + " " +
                 shell_quote(lds) + " " + shell_quote(metal_progress),

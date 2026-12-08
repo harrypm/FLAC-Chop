@@ -182,16 +182,16 @@ build/ld-compress-ng compress --overwrite capture.lds capture.ldf
 build/ld-compress-ng decompress --overwrite capture.ldf capture.lds
 ```
 
-Compression and decompression publish their output transactionally: each writes
-inside a private staging directory beside the destination and publishes only
-after the operation finishes successfully. Without `--overwrite`, publication
-uses an atomic no-replace rename, so a destination created by another process
-during the run is never replaced without requiring hard-link support. Older
-platforms or filesystems without no-replace rename support fall back to
-hard-link publication when available. With `--overwrite`, the staged payload
-is atomically renamed into place. Normal failures and `SIGINT`, `SIGTERM`, or
-`SIGHUP` remove the private staging data; as with any process, `SIGKILL` cannot
-be cleaned up. This applies to every compression backend.
+Compression, decompression, and conversion write inside a private staging
+directory beside the destination and publish only after the operation finishes
+successfully. Without `--overwrite`, the CLI checks that the destination
+filesystem supports no-replace rename or hard links before processing the input.
+Publication uses one of those operations to protect a destination created by
+another process during the run. If neither operation is available, as on some
+macOS SMB mounts, use `--overwrite` if replacing an existing file is acceptable,
+or choose a different output filesystem. With `--overwrite`, a plain rename
+publishes the staged payload. Normal failures and `SIGINT`, `SIGTERM`, or
+`SIGHUP` remove the private staging data. `SIGKILL` prevents cleanup.
 
 ## Backends
 
@@ -281,6 +281,19 @@ comparison. For OpenCL, Vulkan, and Metal, `--threads` parallelizes the CPU
 selected-frame writer after GPU analysis. Vulkan and Metal still support
 `--lpc-order 0` for fixed/Rice-only diagnostics.
 
+Predictive native backends (`native-fixed`, `opencl`, `vulkan`, and `metal`)
+accept `compress --analysis-profile NAME`. Metal defaults to
+`order-guess-mean-estimate-rice` for a faster predictor search and estimated
+Rice costs. Other predictive backends and `bench` default to `exact`.
+Compression remains lossless, and the output size can change.
+
+To select the exact search on Metal:
+
+```sh
+build-metal/ld-compress-ng compress --backend metal \
+    --analysis-profile exact capture.lds
+```
+
 Use explicit native FLAC tuning controls when you are comparing reference or
 accelerated size/speed tradeoffs:
 
@@ -302,11 +315,9 @@ build/ld-compress-ng bench --threads 8 --include-vulkan --vulkan-device INDEX ca
 build-metal/ld-compress-ng bench --threads 8 --include-metal --metal-device INDEX capture.lds
 ```
 
-`bench` also accepts comma-separated native tuning grids, `--analysis-profile`,
+`bench` also accepts comma-separated native tuning grids and profile lists,
 and `--reuse-opencl-session`/`--reuse-vulkan-session`/`--reuse-metal-session`
-for local sweep work. The normal `compress` command keeps the exact native
-analysis profile; the faster analysis profiles are benchmarking/tuning
-controls.
+for local sweep work.
 
 Valid analysis profiles are `exact`, `order-guess-exact-rice`,
 `order-guess-mean-rice`, `order-guess-mean-estimate-rice`,

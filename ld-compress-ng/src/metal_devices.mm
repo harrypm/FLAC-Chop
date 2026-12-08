@@ -26,8 +26,14 @@ MetalDeviceInfo make_device_info(id<MTLDevice> device, std::uint32_t index)
     info.index = index;
     info.device_name = ns_string_to_string([device name]);
     info.available = true;
+#if defined(__x86_64__)
+    // Intel Macs use these properties to distinguish integrated and external GPUs.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     info.low_power = [device isLowPower];
     info.removable = [device isRemovable];
+#pragma clang diagnostic pop
+#endif
     if ([device respondsToSelector:@selector(hasUnifiedMemory)]) {
         info.unified_memory = [device hasUnifiedMemory];
     }

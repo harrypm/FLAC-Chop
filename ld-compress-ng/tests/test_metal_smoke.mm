@@ -93,19 +93,13 @@ id<MTLDevice> select_device(std::optional<std::size_t> requested_index)
     if ([devices count] == 0) {
         return nil;
     }
-    if (requested_index.has_value()) {
-        if (*requested_index >= static_cast<std::size_t>([devices count])) {
-            throw std::runtime_error("requested Metal device index is out of range");
-        }
-        return [devices objectAtIndex:*requested_index];
-    }
-    for (NSUInteger i = 0; i < [devices count]; ++i) {
-        id<MTLDevice> device = [devices objectAtIndex:i];
-        if (![device isLowPower]) {
+    const auto selected = ldcompress::select_metal_device(requested_index);
+    for (id<MTLDevice> device in devices) {
+        if ([device registryID] == selected.registry_id) {
             return device;
         }
     }
-    return [devices objectAtIndex:0];
+    throw std::runtime_error("selected Metal device disappeared during setup");
 }
 
 void run_metal_smoke(const Options& options)

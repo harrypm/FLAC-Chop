@@ -1224,7 +1224,8 @@ compressor or the OpenCL backend.
 The CLI should use explicit subcommands rather than mirroring the old option soup.
 
 ```text
-ld-compress-ng compress [--backend cpu|native-verbatim|native-fixed|opencl|vulkan] INPUT [OUTPUT]
+ld-compress-ng compress [--backend auto|cpu|native-verbatim|native-fixed|opencl|vulkan|metal]
+                        [--analysis-profile NAME] INPUT [OUTPUT]
 ld-compress-ng decompress [--overwrite] [--progress] INPUT [OUTPUT]
 ld-compress-ng verify INPUT [--source ORIGINAL.lds]
 ld-compress-ng convert --pack|--unpack INPUT [OUTPUT]
@@ -1243,6 +1244,10 @@ Implemented behavior:
 - `compress --backend auto|cpu|native-verbatim|native-fixed|opencl|vulkan|metal`
   selects between automatic capability selection, the CPU/libFLAC path,
   reference/debug native FLAC writer paths, and the accelerated encoders.
+- `compress --analysis-profile NAME` selects the predictor and Rice cost
+  search for predictive native backends. Metal compression defaults to
+  `order-guess-mean-estimate-rice`. Other predictive compression backends and
+  `bench` default to `exact`.
 - `decompress` accepts existing `.ldf`, `.raw.oga`, and `.flac.ldf` inputs where
   supported by the implemented decoder path.
 - `verify` reports hashes for the compressed input and the decompressed/repacked
