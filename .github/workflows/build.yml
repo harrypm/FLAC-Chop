@@ -1107,49 +1107,36 @@ jobs:
 
           # Bundle Qt frameworks into the .app so it's self-contained.
           macdeployqt "dist/FLAC-Chop.app"
-          # Bundle SoX and its non-system dylib dependencies into the app.
+          # Bundle SoX and the copy-in ld-compress-ng CLI (Metal backend) into
+          # MacOS/ — the core finds both beside the app exe (it also probes
+          # Contents/Resources/bin) — and make them self-contained:
+          # scripts/macos-bundle-deps.sh copies every Homebrew library they
+          # need, directly or THROUGH ANOTHER LIBRARY, into Frameworks/ and
+          # points all references at the copies. This step used to copy only
+          # the direct dependencies, which left the bundled libsndfile /
+          # libmp3lame / libopusfile loading libopus and libmpg123 from
+          # /opt/homebrew: on a Mac without those formulae the bundled sox
+          # died in dyld before it could do anything.
           mkdir -p "$APP_ROOT/Frameworks"
           SOX_BIN="$(brew --prefix sox)/bin/sox"
           cp "$SOX_BIN" "$APP_ROOT/MacOS/sox"
-          chmod +x "$APP_ROOT/MacOS/sox"
-          # macOS ships bash 3.2 as /bin/bash, which lacks the `mapfile`
-          # builtin (added in bash 4.0) — using it made both macOS arch jobs
-          # fail with "mapfile: command not found" (exit 127). Populate the
-          # array with a portable while-read loop instead.
-          SOX_DEPS=()
-          while IFS= read -r dep; do
-            [ -n "$dep" ] || continue
-            SOX_DEPS+=("$dep")
-          done < <(otool -L "$SOX_BIN" \
-            | awk 'NR>1 {print $1}' \
-            | grep -E '^/opt/homebrew/|^/usr/local/' || true)
-          for dep in "${SOX_DEPS[@]}"; do
-            [ -n "$dep" ] || continue
-            cp -f "$dep" "$APP_ROOT/Frameworks/$(basename "$dep")"
-          done
-          for lib in "$APP_ROOT/Frameworks/"*.dylib; do
-            [ -e "$lib" ] || continue
-            base="$(basename "$lib")"
-            install_name_tool -id "@executable_path/../Frameworks/$base" "$lib"
-          done
-          for bin in "$APP_ROOT/MacOS/sox" "$APP_ROOT/Frameworks/"*.dylib; do
-            [ -e "$bin" ] || continue
-            while IFS= read -r dep; do
-              [ -n "$dep" ] || continue
-              base="$(basename "$dep")"
-              if [ -f "$APP_ROOT/Frameworks/$base" ]; then
-                install_name_tool -change "$dep" "@executable_path/../Frameworks/$base" "$bin"
-              fi
-            done < <(otool -L "$bin" \
-                     | awk 'NR>1 {print $1}' \
-                     | grep -E '^/opt/homebrew/|^/usr/local/' || true)
-          done
+          chmod u+w,+x "$APP_ROOT/MacOS/sox"
+          LDC_BIN="$BUILD_DIR/gui/ld-compress-ng"
+          cp "$LDC_BIN" "$APP_ROOT/MacOS/ld-compress-ng"
+          chmod u+w,+x "$APP_ROOT/MacOS/ld-compress-ng"
+          bash scripts/macos-bundle-deps.sh "$APP_ROOT" \
+            "$APP_ROOT/MacOS/sox" "$APP_ROOT/MacOS/ld-compress-ng"
           # install_name_tool invalidates the code signatures ("changes being
           # made to the file will invalidate the code signature"). With SIP on
           # (every real Mac) arm64 macOS then SIGKILLs the binary (exit 137),
-          # so ad-hoc re-sign before running it. The bundle is signed again
-          # below; this only makes the checks here behave like a real Mac.
-          codesign --force --sign - "$APP_ROOT/MacOS/sox" "$APP_ROOT/Frameworks/"*.dylib
+          # so ad-hoc re-sign before running anything — including the main
+          # exe macdeployqt rewrote, run by the version check below. The
+          # bundle is signed again in the universal job; this only makes the
+          # checks here behave like a real Mac.
+          codesign --force --sign - "$APP_ROOT/MacOS/sox" "$APP_ROOT/MacOS/ld-compress-ng" "$APP_ROOT/Frameworks/"*.dylib
+          if [ -f "$APP_ROOT/MacOS/FLAC-Chop" ]; then
+            codesign --force --sign - "$APP_ROOT/MacOS/FLAC-Chop"
+          fi
           "$APP_ROOT/MacOS/sox" --version
           # ...and it must be able to do FLAC from inside the bundle.
           SOX_FMT="$("$APP_ROOT/MacOS/sox" --help-format flac 2>&1 || true)"
@@ -1157,48 +1144,6 @@ jobs:
             *"Format: flac"*) ;;
             *) echo "::error::the bundled sox has no FLAC support"; exit 1 ;;
           esac
-
-          # Bundle the copy-in ld-compress-ng CLI (Metal backend) the same
-          # way as sox: into MacOS/, brew dylib deps into Frameworks/ with
-          # @executable_path rewrites. The core's ldcdet finds it beside the
-          # app exe (it also probes Contents/Resources/bin).
-          LDC_BIN="$BUILD_DIR/gui/ld-compress-ng"
-          cp "$LDC_BIN" "$APP_ROOT/MacOS/ld-compress-ng"
-          chmod +x "$APP_ROOT/MacOS/ld-compress-ng"
-          LDC_DEPS=()
-          while IFS= read -r dep; do
-            [ -n "$dep" ] || continue
-            LDC_DEPS+=("$dep")
-          done < <(otool -L "$LDC_BIN" \
-            | awk 'NR>1 {print $1}' \
-            | grep -E '^/opt/homebrew/|^/usr/local/' || true)
-          for dep in "${LDC_DEPS[@]}"; do
-            [ -n "$dep" ] || continue
-            cp -f "$dep" "$APP_ROOT/Frameworks/$(basename "$dep")"
-          done
-          for lib in "$APP_ROOT/Frameworks/"*.dylib; do
-            [ -e "$lib" ] || continue
-            base="$(basename "$lib")"
-            install_name_tool -id "@executable_path/../Frameworks/$base" "$lib"
-          done
-          for bin in "$APP_ROOT/MacOS/ld-compress-ng" "$APP_ROOT/Frameworks/"*.dylib; do
-            [ -e "$bin" ] || continue
-            while IFS= read -r dep; do
-              [ -n "$dep" ] || continue
-              base="$(basename "$dep")"
-              if [ -f "$APP_ROOT/Frameworks/$base" ]; then
-                install_name_tool -change "$dep" "@executable_path/../Frameworks/$base" "$bin"
-              fi
-            done < <(otool -L "$bin" \
-                     | awk 'NR>1 {print $1}' \
-                     | grep -E '^/opt/homebrew/|^/usr/local/' || true)
-          done
-          # Same as sox above: re-sign what install_name_tool touched (and the
-          # main exe macdeployqt rewrote, run by the version check below).
-          codesign --force --sign - "$APP_ROOT/MacOS/ld-compress-ng" "$APP_ROOT/Frameworks/"*.dylib
-          if [ -f "$APP_ROOT/MacOS/FLAC-Chop" ]; then
-            codesign --force --sign - "$APP_ROOT/MacOS/FLAC-Chop"
-          fi
           "$APP_ROOT/MacOS/ld-compress-ng" --version
 
           echo "$BUILD_VERSION" > dist/BUILD_VERSION.txt
@@ -1357,26 +1302,52 @@ jobs:
           # above turning into a library one architecture cannot load.
           FRAMEWORKS_DIR="dist/FLAC-Chop.app/Contents/Frameworks"
           DEP_PROBLEMS="$(mktemp)"
+          DEP_WARNINGS="$(mktemp)"
           find "dist/FLAC-Chop.app" -type f -print0 \
             | while IFS= read -r -d "" macho; do
                 case "$(file -b "$macho")" in *Mach-O*) ;; *) continue ;; esac
                 for arch in $(lipo -archs "$macho"); do
+                  # A library's first "dependency" is its own install name.
+                  self_id="$(otool -arch "$arch" -D "$macho" | awk 'NR == 2 { print $1 }')"
                   otool -arch "$arch" -L "$macho" \
                     | awk 'NR>1 {print $1}' \
-                    | { grep '^@executable_path/\.\./Frameworks/' || true; } \
                     | while IFS= read -r dep; do
-                        target="$FRAMEWORKS_DIR/${dep#@executable_path/../Frameworks/}"
-                        if [ ! -f "$target" ]; then
-                          echo "${macho} (${arch}): ${dep} is not in the bundle" >> "$DEP_PROBLEMS"
+                        if [ "$dep" = "$self_id" ]; then
                           continue
                         fi
-                        case " $(lipo -archs "$target") " in
-                          *" ${arch} "*) ;;
-                          *) echo "${macho} (${arch}): ${dep} has no ${arch} slice" >> "$DEP_PROBLEMS" ;;
+                        case "$dep" in
+                          /opt/homebrew/*|/usr/local/*)
+                            # A path on the build machine: a user's Mac does
+                            # not have it. Fatal for the app, its helpers and
+                            # their libraries; a Qt plugin with such a
+                            # reference merely fails to load, so it is only
+                            # reported.
+                            case "$macho" in
+                              */Contents/PlugIns/*)
+                                echo "${macho} (${arch}): ${dep}" >> "$DEP_WARNINGS" ;;
+                              *)
+                                echo "${macho} (${arch}): ${dep} is a path on the build machine, not in the bundle" >> "$DEP_PROBLEMS" ;;
+                            esac
+                            ;;
+                          @executable_path/../Frameworks/*)
+                            target="$FRAMEWORKS_DIR/${dep#@executable_path/../Frameworks/}"
+                            if [ ! -f "$target" ]; then
+                              echo "${macho} (${arch}): ${dep} is not in the bundle" >> "$DEP_PROBLEMS"
+                              continue
+                            fi
+                            case " $(lipo -archs "$target") " in
+                              *" ${arch} "*) ;;
+                              *) echo "${macho} (${arch}): ${dep} has no ${arch} slice" >> "$DEP_PROBLEMS" ;;
+                            esac
+                            ;;
                         esac
                       done
                 done
               done
+          if [ -s "$DEP_WARNINGS" ]; then
+            echo "::warning::Qt plugins that reference build-machine libraries (they will not load on a user's Mac):"
+            sort -u "$DEP_WARNINGS"
+          fi
           if [ -s "$DEP_PROBLEMS" ]; then
             echo "::error::the universal app is not self-contained:"
             sort -u "$DEP_PROBLEMS"
