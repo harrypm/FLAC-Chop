@@ -29,3 +29,5 @@
 
 # Stray top-level CMake artifacts (from a build run without a build subdir)
 /CMakeFiles/
+__pycache__/
+*.pyc
