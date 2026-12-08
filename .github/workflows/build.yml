@@ -93,10 +93,12 @@ jobs:
             runner: ubuntu-22.04
             linuxdeploy_arch: x86_64
             artifact_suffix: x86
+            deb_arch: amd64
           - arch: arm64
             runner: ubuntu-22.04-arm
             linuxdeploy_arch: aarch64
             artifact_suffix: arm64
+            deb_arch: arm64
     runs-on: ${{ matrix.runner }}
     needs: cargo-tests
     steps:
@@ -315,6 +317,46 @@ jobs:
         with:
           name: linux-appimage-${{ matrix.arch }}
           path: linux_FLAC-Chop_*_${{ matrix.artifact_suffix }}.AppImage
+          if-no-files-found: error
+
+      - name: Package .deb (the AppImage's own tree under /opt/flac-chop)
+        # One self-contained .deb for the Debian family (Debian 12+, Ubuntu
+        # 22.04+, Mint 21+): scripts/build-deb.sh installs the deployed
+        # AppDir — bundled Qt6, the FLAC-capable SoX, ld-compress-ng — under
+        # /opt/flac-chop, so the package does not depend on the
+        # distribution's Qt6 or sox packages. Every other distribution uses
+        # the AppImage.
+        run: |
+          set -eux
+          DEB_NAME="linux_FLAC-Chop_${{ steps.version.outputs.version }}_${{ matrix.artifact_suffix }}.deb"
+          bash scripts/build-deb.sh AppDir "${{ steps.version.outputs.version }}" "${{ matrix.deb_arch }}" "$DEB_NAME"
+          test -f "$DEB_NAME"
+
+      - name: Verify the .deb installs and cuts FLAC on clean Debian and Ubuntu
+        # Clean containers: no SoX, no Qt, no graphics libraries. apt has to
+        # resolve the package's Depends by itself, and the cut has to run on
+        # the bundled SoX (scripts/test-deb-install.sh).
+        run: |
+          set -eux
+          DEB_NAME="linux_FLAC-Chop_${{ steps.version.outputs.version }}_${{ matrix.artifact_suffix }}.deb"
+          WORK="$(mktemp -d)"
+          chmod 755 "$WORK"
+          cp "$DEB_NAME" "$WORK/flac-chop.deb"
+          AppDir/usr/bin/sox -D -r 20000 -n -b 8 "$WORK/in_8-bit_20msps.flac" synth 2 sine 1000 vol 0.5
+          chmod 644 "$WORK"/*
+          for image in debian:12 ubuntu:24.04; do
+            docker run --rm \
+              -v "$WORK:/t:ro" \
+              -v "$PWD/scripts/test-deb-install.sh:/test.sh:ro" \
+              "$image" sh /test.sh "FLAC-Chop ${{ steps.version.outputs.version }}"
+          done
+          rm -rf "$WORK"
+
+      - name: Upload Linux .deb
+        uses: actions/upload-artifact@v6
+        with:
+          name: linux-deb-${{ matrix.arch }}
+          path: linux_FLAC-Chop_*_${{ matrix.artifact_suffix }}.deb
           if-no-files-found: error
 
   # --- Windows EXE (x86_64 via MSYS2 CLANG64) ---
@@ -1213,16 +1255,40 @@ jobs:
           cp -R stage-arm64/FLAC-Chop.app dist/FLAC-Chop.app
 
           # Lipo-merge the Mach-O binaries; copy non-binary files from arm64.
+          #
+          # The two architectures are built from separate Homebrew bottle
+          # sets, and those drift apart: on the v1.2.0 tag run arm64 bundled
+          # libcrypto.4 / libssl.4 / libicu*.79 while x86_64 bundled
+          # libcrypto.3 / libssl.3 / libicu*.78 (plus libjasper, liblcms2,
+          # libmng). Demanding the same file on both sides failed the merge
+          # and no release was published. A file only one side has is kept
+          # single-arch: each slice of a merged binary refers to its own
+          # side's library names, and dyld only ever loads the copy that
+          # slice asked for. The dependency check below proves it.
           while IFS= read -r rel; do
             ARM_FILE="stage-arm64/${rel}"
             X86_FILE="stage-x86_64/${rel}"
             OUT_FILE="dist/${rel}"
             if file "$ARM_FILE" | grep -q "Mach-O"; then
-              lipo -create "$ARM_FILE" "$X86_FILE" -output "$OUT_FILE"
+              if [ -f "$X86_FILE" ]; then
+                lipo -create "$ARM_FILE" "$X86_FILE" -output "$OUT_FILE"
+              else
+                echo "arm64-only, kept single-arch: ${rel}"
+                cp "$ARM_FILE" "$OUT_FILE"
+              fi
             else
               cp "$ARM_FILE" "$OUT_FILE"
             fi
           done < <(cd stage-arm64 && find FLAC-Chop.app -type f | sort)
+          # ...and whatever only the x86_64 build bundled.
+          while IFS= read -r rel; do
+            if [ -e "stage-arm64/${rel}" ] || [ -L "stage-arm64/${rel}" ]; then
+              continue
+            fi
+            echo "x86_64-only, kept single-arch: ${rel}"
+            mkdir -p "dist/$(dirname "$rel")"
+            cp -R "stage-x86_64/${rel}" "dist/${rel}"
+          done < <(cd stage-x86_64 && find FLAC-Chop.app \( -type f -o -type l \) | sort)
           chmod +x dist/FLAC-Chop.app/Contents/MacOS/FLAC-Chop
 
           # lipo-merging invalidates the per-arch code signatures that
@@ -1263,10 +1329,85 @@ jobs:
               done
           codesign --force --sign - "dist/FLAC-Chop.app"
 
-          # Verify both arches are present.
-          LIPO_ARCHS="$(lipo -archs dist/FLAC-Chop.app/Contents/MacOS/FLAC-Chop)"
-          echo "$LIPO_ARCHS" | grep -q 'arm64'
-          echo "$LIPO_ARCHS" | grep -q 'x86_64'
+          # Verify both arches are present — in the app and in the two
+          # helpers it runs (a single-arch sox would leave one kind of Mac
+          # unable to cut).
+          for exe in FLAC-Chop sox ld-compress-ng; do
+            LIPO_ARCHS="$(lipo -archs "dist/FLAC-Chop.app/Contents/MacOS/$exe")"
+            case "$LIPO_ARCHS" in *arm64*) ;; *) echo "::error::$exe has no arm64 slice"; exit 1 ;; esac
+            case "$LIPO_ARCHS" in *x86_64*) ;; *) echo "::error::$exe has no x86_64 slice"; exit 1 ;; esac
+          done
+
+          # Self-contained check: every bundled library that any slice of
+          # any binary asks for must be in the bundle AND carry that slice's
+          # architecture. This is what catches the bottle drift described
+          # above turning into a library one architecture cannot load.
+          FRAMEWORKS_DIR="dist/FLAC-Chop.app/Contents/Frameworks"
+          DEP_PROBLEMS="$(mktemp)"
+          find "dist/FLAC-Chop.app" -type f -print0 \
+            | while IFS= read -r -d "" macho; do
+                case "$(file -b "$macho")" in *Mach-O*) ;; *) continue ;; esac
+                for arch in $(lipo -archs "$macho"); do
+                  otool -arch "$arch" -L "$macho" \
+                    | awk 'NR>1 {print $1}' \
+                    | { grep '^@executable_path/\.\./Frameworks/' || true; } \
+                    | while IFS= read -r dep; do
+                        target="$FRAMEWORKS_DIR/${dep#@executable_path/../Frameworks/}"
+                        if [ ! -f "$target" ]; then
+                          echo "${macho} (${arch}): ${dep} is not in the bundle" >> "$DEP_PROBLEMS"
+                          continue
+                        fi
+                        case " $(lipo -archs "$target") " in
+                          *" ${arch} "*) ;;
+                          *) echo "${macho} (${arch}): ${dep} has no ${arch} slice" >> "$DEP_PROBLEMS" ;;
+                        esac
+                      done
+                done
+              done
+          if [ -s "$DEP_PROBLEMS" ]; then
+            echo "::error::the universal app is not self-contained:"
+            sort -u "$DEP_PROBLEMS"
+            exit 1
+          fi
+
+          # Run the merged, re-signed app the way a user's Mac would: the
+          # version, the bundled SoX's FLAC support, and a real cut with
+          # nothing on PATH — natively, then the x86_64 slices under Rosetta
+          # when the runner has it.
+          MACOS_DIR="$PWD/dist/FLAC-Chop.app/Contents/MacOS"
+          EXPECTED="FLAC-Chop ${BUILD_VERSION}"
+          CUT_WORK="$(mktemp -d)"
+          "$MACOS_DIR/sox" -D -r 20000 -n -b 8 "$CUT_WORK/in_8-bit_20msps.flac" synth 2 sine 1000 vol 0.5
+          RUN_ARCHS="native"
+          if /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
+            RUN_ARCHS="native x86_64"
+          else
+            echo "::warning::Rosetta is not available on this runner; the x86_64 slices were checked statically only"
+          fi
+          for run_arch in $RUN_ARCHS; do
+            if [ "$run_arch" = "native" ]; then
+              AS=""
+            else
+              AS="/usr/bin/arch -x86_64"
+            fi
+            OUT="$($AS "$MACOS_DIR/FLAC-Chop" --version)"
+            echo "universal app ($run_arch) reports: $OUT (expected: $EXPECTED)"
+            [ "$OUT" = "$EXPECTED" ]
+            SOX_FMT="$($AS "$MACOS_DIR/sox" --help-format flac 2>&1 || true)"
+            case "$SOX_FMT" in
+              *"Format: flac"*) ;;
+              *) echo "::error::the bundled sox ($run_arch) has no FLAC support"; exit 1 ;;
+            esac
+            LDC_OUT="$($AS "$MACOS_DIR/ld-compress-ng" --version)"
+            case "$LDC_OUT" in ld-compress-ng*) ;; *) echo "::error::bundled ld-compress-ng ($run_arch) did not answer"; exit 1 ;; esac
+            rm -f "$CUT_WORK/out.flac"
+            env -i HOME="$CUT_WORK" PATH=/nonexistent \
+              $AS "$MACOS_DIR/FLAC-Chop" "$CUT_WORK/in_8-bit_20msps.flac" "$CUT_WORK/out.flac" 10000 20000 --units samples
+            GOT="$("$MACOS_DIR/sox" --i -s "$CUT_WORK/out.flac")"
+            echo "universal app ($run_arch) cut holds $GOT samples (expected 20000)"
+            [ "$GOT" = "20000" ]
+          done
+          rm -rf "$CUT_WORK"
 
           DMG_STAGE_DIR="dmg-stage"
           rm -rf "$DMG_STAGE_DIR"
@@ -1515,11 +1656,29 @@ jobs:
         id: notes
         env:
           TAG: ${{ steps.tag.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eux
-          # Base for the changelog range: the closest preceding v* tag.
-          # (deps-* tags are dep caches, not releases — never match them.)
-          PREV=$(git describe --tags --abbrev=0 --match 'v*' "${TAG}^" 2>/dev/null || true)
+          # Base for the changelog range: the closest preceding v* tag that
+          # was actually published as a release. A tag whose build failed
+          # never became one (v1.2.0: the macOS universal merge failed and
+          # the release job was skipped), and notes based on it would leave
+          # out everything users never received — so tags without a release
+          # are passed over. If the release list cannot be read, this is the
+          # plain closest preceding v* tag. (deps-* tags are dep caches, not
+          # releases — never match them.)
+          RELEASED="$(gh release list --repo "${{ github.repository }}" --exclude-drafts --limit 200 \
+            --json tagName --jq '.[].tagName' || true)"
+          EXCLUDES=()
+          if [ -n "$RELEASED" ]; then
+            while IFS= read -r t; do
+              [ -n "$t" ] || continue
+              if ! printf '%s\n' "$RELEASED" | grep -qxF "$t"; then
+                EXCLUDES+=(--exclude "$t")
+              fi
+            done < <(git tag -l 'v*')
+          fi
+          PREV=$(git describe --tags --abbrev=0 --match 'v*' ${EXCLUDES[@]+"${EXCLUDES[@]}"} "${TAG}^" 2>/dev/null || true)
           if [ -n "$PREV" ]; then
             RANGE="${PREV}..${TAG}"
           else
@@ -1538,9 +1697,10 @@ jobs:
             # CI / metadata (readme.md, dev_notes.md, .github/*, FUNDING.yml, …)
             # is left out — unless its subject marks it critical, e.g.
             # "docs: critical — new install steps", which is release info users
-            # must see. Code = core/ or gui/ sources, CMake/build.rs, deps.
+            # must see. Code = core/, gui/ or the copy-in ld-compress-ng/
+            # sources, CMake/build.rs, deps.
             code=$(git diff-tree --no-commit-id --name-only -r "$sha" \
-              | grep -E '^(core/|gui/|CMakeLists\.txt|build\.rs|deps/)' \
+              | grep -E '^(core/|gui/|ld-compress-ng/|CMakeLists\.txt|build\.rs|deps/)' \
               | grep -vE '\.md$' | head -n 1 || true)
             if [ -z "$code" ] \
               && ! printf '%s' "$s" | grep -qiE 'critical|breaking'; then
@@ -1560,6 +1720,10 @@ jobs:
             echo '> [!NOTE]'
             echo '> Published release artifacts are self-contained builds with bundled'
             echo '> SoX and required runtime dependencies — no separate SoX install needed.'
+            echo '>'
+            echo '> **Linux:** the `.AppImage` runs on any distribution with glibc 2.35 or newer'
+            echo '> (Fedora, Arch, openSUSE, Debian 12+, Ubuntu 22.04+, …). The `.deb` is the same'
+            echo '> build packaged for Debian 12+, Ubuntu 22.04+ and Mint 21+.'
             echo
             # printf '%b' (never a bare variable format): a bullet string
             # starts with "- ", which printf would parse as an option.
@@ -1581,6 +1745,8 @@ jobs:
           files: |
             release-assets/**/linux_FLAC-Chop_*_x86.AppImage
             release-assets/**/linux_FLAC-Chop_*_arm64.AppImage
+            release-assets/**/linux_FLAC-Chop_*_x86.deb
+            release-assets/**/linux_FLAC-Chop_*_arm64.deb
             release-assets/**/windows_FLAC-Chop_*_x86_64_installer.exe
             release-assets/**/windows_FLAC-Chop_*_x86_64_portable.zip
             release-assets/**/windows_FLAC-Chop_*_arm64_installer.exe

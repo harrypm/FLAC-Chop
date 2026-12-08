@@ -19,6 +19,11 @@ Windows (per arch, x86_64 + arm64):
 - `windows_FLAC-Chop_<version>_<arch>_installer.exe` — the **installer** (Inno Setup, per-user: no admin needed, Start-menu/desktop shortcuts, uninstaller).
 - `windows_FLAC-Chop_<version>_<arch>_portable.zip` — the **portable** build: extract anywhere and run `flac-chop.exe`; nothing is written outside that folder.
 
+Linux (per arch, `x86` + `arm64`) — both are self-contained (bundled Qt 6, a FLAC-capable SoX and `ld-compress-ng`); no separate SoX install is needed:
+
+- `linux_FLAC-Chop_<version>_<arch>.AppImage` — runs on **any distribution with glibc 2.35 or newer** (Fedora, Arch, openSUSE, Debian 12+, Ubuntu 22.04+, Mint 21+, …): `chmod +x` it and run.
+- `linux_FLAC-Chop_<version>_<arch>.deb` — the same build packaged for **Debian 12+ / Ubuntu 22.04+ / Mint 21+**: `sudo apt install ./linux_FLAC-Chop_<version>_<arch>.deb`. Installs under `/opt/flac-chop` with a `flac-chop` command and a menu entry.
+
 Every packaged build reports its release version (window title, `flac-chop --version`); the CI packaging tests fail the build if a packaged binary would report a `dev-` version on a release.
 
 
