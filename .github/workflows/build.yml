@@ -1289,7 +1289,20 @@ jobs:
             mkdir -p "dist/$(dirname "$rel")"
             cp -R "stage-x86_64/${rel}" "dist/${rel}"
           done < <(cd stage-x86_64 && find FLAC-Chop.app \( -type f -o -type l \) | sort)
+          # Artifacts do not carry the executable bit across jobs, so every
+          # program in MacOS/ arrives here as a plain file. The app itself
+          # used to be the only one made executable again: the merged sox
+          # and ld-compress-ng stayed mode 644 ("Permission denied" — found
+          # by the cut test below, the first step to ever run them from the
+          # merged app), which an app cannot recover from at run time.
           chmod +x dist/FLAC-Chop.app/Contents/MacOS/FLAC-Chop
+          find "dist/FLAC-Chop.app/Contents/MacOS" -type f -print0 \
+            | while IFS= read -r -d "" exe; do
+                case "$(file -b "$exe")" in *Mach-O*) chmod +x "$exe" ;; esac
+              done
+          for exe in FLAC-Chop sox ld-compress-ng; do
+            test -x "dist/FLAC-Chop.app/Contents/MacOS/$exe"
+          done
 
           # lipo-merging invalidates the per-arch code signatures that
           # macdeployqt applied. Re-sign leaf code (dylibs/so + frameworks)
