@@ -1396,6 +1396,11 @@ void MainWindow::setProbeInfo()
     } else {
         m_headerRateLabel->setText(tr("%1 Hz (header)").arg(m_probe.header_sample_rate));
     }
+    // Sample format, from the probe. (This row only ever showed the "—"
+    // placeholder: it was reset on a failed probe and never filled in on a
+    // good one.)
+    m_bitsChLabel->setText(tr("%1-bit / %2 ch")
+        .arg(m_probe.bits_per_sample).arg(m_probe.channels));
     // Process button label: FLAC (0) and Ogg FLAC (6) are cut FLAC→FLAC;
     // anything else (WAV / raw PCM / packed .lds) is CONVERTED to FLAC.
     m_processBtn->setText((m_probe.format == 0 || m_probe.format == 6)

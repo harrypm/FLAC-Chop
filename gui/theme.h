@@ -90,26 +90,51 @@ inline void applyFusionStyleIfAvailable(QApplication &application)
 }
 
 // Stock dark Fusion palette (neutral grey/black, legacy blue Highlight).
+// Set a palette role so that it COUNTS as set.
+//
+// A default-constructed QPalette is a copy of the application's current
+// palette with nothing marked as set, and on Qt 6.2 (what the Linux builds
+// ship) QPalette::setColor() marks a role only when the colour actually
+// changes. Building the dark palette while the dark palette was already
+// active therefore marked nothing; QApplication::setPalette() resolved the
+// "empty" palette against the style's light default, the window went light,
+// the palette-change re-assert set dark again (which now differed, so it
+// stuck), the next change flipped it back, and so on without end: the
+// default dark theme came up light about half the time and the application
+// repainted itself in a loop. Writing a different colour first makes the
+// role register on every Qt version.
+inline void setStockColor(QPalette &palette, QPalette::ColorGroup group,
+                          QPalette::ColorRole role, const QColor &color)
+{
+    const QColor other = (color == QColor(1, 2, 3)) ? QColor(3, 2, 1) : QColor(1, 2, 3);
+    palette.setColor(group, role, other);
+    palette.setColor(group, role, color);
+}
+inline void setStockColor(QPalette &palette, QPalette::ColorRole role, const QColor &color)
+{
+    setStockColor(palette, QPalette::All, role, color);
+}
+
 inline QPalette stockDarkPalette()
 {
     QPalette palette;
-    palette.setColor(QPalette::Window, QColor(53, 53, 53));
-    palette.setColor(QPalette::WindowText, QColor(255, 255, 255));
-    palette.setColor(QPalette::Base, QColor(25, 25, 25));
-    palette.setColor(QPalette::AlternateBase, QColor(64, 64, 64));
-    palette.setColor(QPalette::ToolTipBase, QColor(53, 53, 53));
-    palette.setColor(QPalette::ToolTipText, QColor(255, 255, 255));
-    palette.setColor(QPalette::Text, QColor(255, 255, 255));
-    palette.setColor(QPalette::Button, QColor(53, 53, 53));
-    palette.setColor(QPalette::ButtonText, QColor(255, 255, 255));
-    palette.setColor(QPalette::BrightText, QColor(0xFF, 0x55, 0x55));
-    palette.setColor(QPalette::Highlight, QColor(42, 130, 218));
-    palette.setColor(QPalette::HighlightedText, QColor(255, 255, 255));
-    palette.setColor(QPalette::Disabled, QPalette::WindowText, QColor(160, 160, 160));
-    palette.setColor(QPalette::Disabled, QPalette::Text, QColor(160, 160, 160));
-    palette.setColor(QPalette::Disabled, QPalette::ButtonText, QColor(160, 160, 160));
-    palette.setColor(QPalette::Disabled, QPalette::Highlight, QColor(80, 80, 80));
-    palette.setColor(QPalette::Disabled, QPalette::HighlightedText, QColor(255, 255, 255));
+    setStockColor(palette, QPalette::Window, QColor(53, 53, 53));
+    setStockColor(palette, QPalette::WindowText, QColor(255, 255, 255));
+    setStockColor(palette, QPalette::Base, QColor(25, 25, 25));
+    setStockColor(palette, QPalette::AlternateBase, QColor(64, 64, 64));
+    setStockColor(palette, QPalette::ToolTipBase, QColor(53, 53, 53));
+    setStockColor(palette, QPalette::ToolTipText, QColor(255, 255, 255));
+    setStockColor(palette, QPalette::Text, QColor(255, 255, 255));
+    setStockColor(palette, QPalette::Button, QColor(53, 53, 53));
+    setStockColor(palette, QPalette::ButtonText, QColor(255, 255, 255));
+    setStockColor(palette, QPalette::BrightText, QColor(0xFF, 0x55, 0x55));
+    setStockColor(palette, QPalette::Highlight, QColor(42, 130, 218));
+    setStockColor(palette, QPalette::HighlightedText, QColor(255, 255, 255));
+    setStockColor(palette, QPalette::Disabled, QPalette::WindowText, QColor(160, 160, 160));
+    setStockColor(palette, QPalette::Disabled, QPalette::Text, QColor(160, 160, 160));
+    setStockColor(palette, QPalette::Disabled, QPalette::ButtonText, QColor(160, 160, 160));
+    setStockColor(palette, QPalette::Disabled, QPalette::Highlight, QColor(80, 80, 80));
+    setStockColor(palette, QPalette::Disabled, QPalette::HighlightedText, QColor(255, 255, 255));
     return palette;
 }
 
@@ -119,23 +144,23 @@ inline QPalette stockDarkPalette()
 inline QPalette stockLightPalette()
 {
     QPalette palette;
-    palette.setColor(QPalette::Window, QColor(239, 239, 239));
-    palette.setColor(QPalette::WindowText, QColor(0, 0, 0));
-    palette.setColor(QPalette::Base, QColor(255, 255, 255));
-    palette.setColor(QPalette::AlternateBase, QColor(245, 245, 245));
-    palette.setColor(QPalette::ToolTipBase, QColor(255, 255, 255));
-    palette.setColor(QPalette::ToolTipText, QColor(0, 0, 0));
-    palette.setColor(QPalette::Text, QColor(0, 0, 0));
-    palette.setColor(QPalette::Button, QColor(239, 239, 239));
-    palette.setColor(QPalette::ButtonText, QColor(0, 0, 0));
-    palette.setColor(QPalette::BrightText, QColor(0xFF, 0x55, 0x55));
-    palette.setColor(QPalette::Highlight, QColor(42, 130, 218));
-    palette.setColor(QPalette::HighlightedText, QColor(255, 255, 255));
-    palette.setColor(QPalette::Disabled, QPalette::WindowText, QColor(120, 120, 120));
-    palette.setColor(QPalette::Disabled, QPalette::Text, QColor(120, 120, 120));
-    palette.setColor(QPalette::Disabled, QPalette::ButtonText, QColor(120, 120, 120));
-    palette.setColor(QPalette::Disabled, QPalette::Highlight, QColor(200, 200, 200));
-    palette.setColor(QPalette::Disabled, QPalette::HighlightedText, QColor(0, 0, 0));
+    setStockColor(palette, QPalette::Window, QColor(239, 239, 239));
+    setStockColor(palette, QPalette::WindowText, QColor(0, 0, 0));
+    setStockColor(palette, QPalette::Base, QColor(255, 255, 255));
+    setStockColor(palette, QPalette::AlternateBase, QColor(245, 245, 245));
+    setStockColor(palette, QPalette::ToolTipBase, QColor(255, 255, 255));
+    setStockColor(palette, QPalette::ToolTipText, QColor(0, 0, 0));
+    setStockColor(palette, QPalette::Text, QColor(0, 0, 0));
+    setStockColor(palette, QPalette::Button, QColor(239, 239, 239));
+    setStockColor(palette, QPalette::ButtonText, QColor(0, 0, 0));
+    setStockColor(palette, QPalette::BrightText, QColor(0xFF, 0x55, 0x55));
+    setStockColor(palette, QPalette::Highlight, QColor(42, 130, 218));
+    setStockColor(palette, QPalette::HighlightedText, QColor(255, 255, 255));
+    setStockColor(palette, QPalette::Disabled, QPalette::WindowText, QColor(120, 120, 120));
+    setStockColor(palette, QPalette::Disabled, QPalette::Text, QColor(120, 120, 120));
+    setStockColor(palette, QPalette::Disabled, QPalette::ButtonText, QColor(120, 120, 120));
+    setStockColor(palette, QPalette::Disabled, QPalette::Highlight, QColor(200, 200, 200));
+    setStockColor(palette, QPalette::Disabled, QPalette::HighlightedText, QColor(0, 0, 0));
     return palette;
 }
 
@@ -229,8 +254,9 @@ public:
         if (!qEnvironmentVariableIsSet("FLAC_CHOP_DEBUG_THEME"))
             return;
         const QColor w = palette().color(QPalette::Window);
-        std::fprintf(stderr, "[theme] %s dark=%d Window=#%02X%02X%02X%s\n",
+        std::fprintf(stderr, "[theme] %s dark=%d Window=#%02X%02X%02X set=%llx%s\n",
                      what, int(dark), w.red(), w.green(), w.blue(),
+                     static_cast<unsigned long long>(palette().resolveMask()),
                      paletteToo ? "" : " (pre-setPalette)");
         std::fflush(stderr);
     }
@@ -244,7 +270,7 @@ protected:
         if (event && event->type() == QEvent::ApplicationPaletteChange) {
             trace("event: ApplicationPaletteChange", m_reassertDark, true);
             const bool result = QApplication::event(event);
-            if (!m_reasserting) {
+            if (!m_reasserting && !stockThemeIsInPlace()) {
                 m_reasserting = true;
                 QTimer::singleShot(0, this, [this]() {
                     QApplication::setPalette(m_reassertDark ? stockDarkPalette()
@@ -260,10 +286,33 @@ protected:
     }
 
 private:
+    // Is the application palette still the stock theme's? The re-assert
+    // below answers a palette change by setting the palette, which is itself
+    // a palette change: unless it stops once the colours are right, the two
+    // keep each other going (Qt 6.2 delivers the change event after the
+    // re-assert has returned, so the m_reasserting flag does not catch it)
+    // and the application repaints itself without end.
+    bool stockThemeIsInPlace() const
+    {
+        const QPalette want = m_reassertDark ? stockDarkPalette() : stockLightPalette();
+        const QPalette have = palette();
+        for (QPalette::ColorRole role : { QPalette::Window, QPalette::WindowText, QPalette::Base,
+                                          QPalette::Button, QPalette::ButtonText,
+                                          QPalette::Highlight }) {
+            if (have.color(QPalette::Active, role) != want.color(QPalette::Active, role))
+                return false;
+        }
+        return true;
+    }
+
     void applyStockTheme(bool dark)
     {
         trace("applyStockTheme: start", dark, false);
         m_reassertDark = dark;
+        // This function and its deferred second pass put the theme in place
+        // themselves: keep the event() override from queueing a re-assert of
+        // its own for the palette changes they cause on the way.
+        m_reasserting = true;
         // Set the isDarkTheme property BEFORE setPalette(): setPalette()
         // synchronously propagates PaletteChange to every widget, and
         // custom-painted widgets read this property during that propagation.
@@ -287,9 +336,7 @@ private:
         // event. The palette-change path already re-asserts via a deferred
         // timer and that completes in one pass; mirror that here so a menu
         // click switches fully without needing a second click. Harmless at
-        // startup (same palette). m_reasserting prevents the event()
-        // override from stacking another deferred re-assert on top.
-        m_reasserting = true;
+        // startup (same palette).
         QTimer::singleShot(0, this, [this]() {
             QApplication::setPalette(m_reassertDark ? stockDarkPalette()
                                                    : stockLightPalette());
@@ -312,8 +359,32 @@ private:
     void forceCompleteRepaint()
     {
         const QString sheet = styleSheet();
+        const auto setRolesBefore = palette().resolveMask();
         setStyleSheet(QString());
+        // Removing the style sheet style is not neutral on Qt 6.2 (what the
+        // Linux builds ship): once widgets exist it clears the application
+        // palette's record of which roles were set (the colours stay), and
+        // putting the sheet back would then resolve that "nothing set"
+        // palette against Fusion's light default. Under a style sheet the
+        // widgets take the application palette when they are polished, so
+        // they all went light with it and stayed light: the default dark
+        // theme came up light on Linux. Put the stock theme back BEFORE the
+        // sheet returns, so the re-polish below hands every widget the
+        // right palette.
+        if (palette().resolveMask() != setRolesBefore || !stockThemeIsInPlace()) {
+            trace("repaint: removing the style sheet disturbed the palette", m_reassertDark, true);
+            restoreStockPalette();
+        }
         setStyleSheet(sheet);
+        // The same loss can follow the re-polish; the colours are right by
+        // now, so this only restores the record of them being set (without
+        // it the next style or platform theme event would resolve the
+        // palette to the light default again).
+        if (palette().resolveMask() != setRolesBefore || !stockThemeIsInPlace()) {
+            trace("repaint: restoring the style sheet disturbed the palette", m_reassertDark, true);
+            restoreStockPalette();
+        }
+        trace("repaint: widgets re-polished", m_reassertDark, true);
         const auto tops = QApplication::topLevelWidgets();
         for (QWidget *top : tops) {
             top->repaint();
@@ -322,6 +393,12 @@ private:
                 kid->repaint();
             }
         }
+    }
+
+    void restoreStockPalette()
+    {
+        QApplication::setPalette(m_reassertDark ? stockDarkPalette() : stockLightPalette());
+        enforceInputWidgetContrast(*this);
     }
 
     bool m_reassertDark = true;
