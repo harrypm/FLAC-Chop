@@ -1086,9 +1086,11 @@ jobs:
           test -x "$DEPS/sox/bin/sox"
           "$DEPS/sox/bin/sox" --version
           bash scripts/macos-build-flac.sh "$DEPS/flac"
-          # The build below finds libFLAC / libogg through pkg-config, and
-          # the stage step takes SoX from FC_SOX_BIN.
-          echo "PKG_CONFIG_PATH=$DEPS/flac/lib/pkgconfig" >> "$GITHUB_ENV"
+          # The build step puts FC_FLAC_PREFIX on PKG_CONFIG_PATH itself
+          # (setting PKG_CONFIG_PATH here does not survive: the Qt install
+          # action below replaces it), and the stage step takes SoX from
+          # FC_SOX_BIN.
+          echo "FC_FLAC_PREFIX=$DEPS/flac" >> "$GITHUB_ENV"
           echo "FC_SOX_BIN=$DEPS/sox/bin/sox" >> "$GITHUB_ENV"
 
       # Intel only (see above). Qt's own macOS binaries are universal; the
@@ -1125,6 +1127,11 @@ jobs:
             export CMAKE_PREFIX_PATH="${QT_ROOT_DIR}:${CMAKE_PREFIX_PATH:-}"
           else
             export CMAKE_PREFIX_PATH="$(brew --prefix qt@6):${CMAKE_PREFIX_PATH:-}"
+          fi
+          # The Intel leg's own static libogg + libFLAC, for the copy-in
+          # ld-compress-ng (found through pkg-config).
+          if [ -n "${FC_FLAC_PREFIX:-}" ]; then
+            export PKG_CONFIG_PATH="${FC_FLAC_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           fi
           # Pass the resolved release version explicitly so the in-app
           # version (title bar, --version, update check) can never fall back
