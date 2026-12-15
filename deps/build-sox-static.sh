@@ -30,7 +30,7 @@
 #   - MSYS2 MINGW64      (mingw-w64-x86_64-gcc)
 #   - MSYS2 CLANGARM64   (mingw-w64-clang-aarch64-clang)
 #   - Linux              (system gcc)
-#   - macOS              (clang / brew toolchain)
+#   - macOS              (Apple clang; what the macOS x86_64 CI leg bundles)
 set -euo pipefail
 
 PREFIX="${1:?usage: build-sox-static.sh <prefix>}"
@@ -106,8 +106,11 @@ build_flac() {
   # Ensure the installed static FLAC headers do NOT declare FLAC_API as
   # __declspec(dllimport) — that would make SoX's flac.o reference __imp_FLAC__*
   # import stubs (which don't exist in a static libFLAC). Patch export.h in place.
+  # (`sed -i.bak`, then drop the backup: plain `sed -i <script>` is GNU-only —
+  # macOS's sed takes the script for the backup suffix and fails.)
   if [ -f "$PREFIX/include/FLAC/export.h" ]; then
-    sed -i 's/__declspec(dllimport)//g' "$PREFIX/include/FLAC/export.h"
+    sed -i.bak 's/__declspec(dllimport)//g' "$PREFIX/include/FLAC/export.h"
+    rm -f "$PREFIX/include/FLAC/export.h.bak"
   fi
 }
 
@@ -155,6 +158,7 @@ build_sox() {
     --without-png \
     --without-sndfile \
     --without-alsa \
+    --without-coreaudio \
     --without-ao \
     --without-oss \
     --without-sndio \
