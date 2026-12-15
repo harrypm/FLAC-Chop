@@ -1030,14 +1030,40 @@ jobs:
           # every brew command print a tap-trust warning. We don't use it —
           # untap it (best-effort) so brew runs clean.
           brew untap aws/tap 2>/dev/null || true
-          brew install cmake ninja qt@6 pkg-config sox flac libogg
-          # qt@6 is keg-only; force-link it so cmake finds qmake6 on the brew
-          # prefix. The runner image now ships qt@6 already force-linked, so
-          # guard the link to avoid the "Already linked" warning — only link
-          # when the qmake6 symlink is missing.
-          if [ ! -x "$(brew --prefix)/bin/qmake6" ]; then
-            brew link --force qt@6
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            # Homebrew stopped building Intel bottles (September 2026) and
+            # the Intel runner image stopped shipping qt@6 (image 20261207),
+            # so `brew install qt@6` here builds Qt and its 82 dependencies
+            # from source: an hour, then a failure (a 404 on gnu-getopt's
+            # source, a lock-directory race). Qt for this leg comes from
+            # Qt's own prebuilt binaries in the next step instead.
+            # Nothing already on the image is upgraded either: without
+            # bottles an "upgrade" of cmake is a from-source build too.
+            export HOMEBREW_NO_INSTALL_UPGRADE=1
+            export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+            brew install cmake ninja pkg-config sox flac libogg
+          else
+            brew install cmake ninja qt@6 pkg-config sox flac libogg
+            # qt@6 is keg-only; force-link it so cmake finds qmake6 on the
+            # brew prefix. The runner image may ship qt@6 already
+            # force-linked, so guard the link to avoid the "Already linked"
+            # warning — only link when the qmake6 symlink is missing.
+            if [ ! -x "$(brew --prefix)/bin/qmake6" ]; then
+              brew link --force qt@6
+            fi
           fi
+
+      # Intel only (see above). Qt's own macOS binaries are universal; the
+      # stage step below keeps just this leg's architecture of them.
+      - name: Install Qt (x86_64, Qt's prebuilt binaries)
+        if: matrix.arch == 'x86_64'
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          host: mac
+          target: desktop
+          arch: clang_64
+          cache: true
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -1054,8 +1080,14 @@ jobs:
       - name: Build FLAC-Chop
         run: |
           set -eux
-          # Make cmake find the keg-only Qt@6.
-          export CMAKE_PREFIX_PATH="$(brew --prefix qt@6):${CMAKE_PREFIX_PATH:-}"
+          # Make cmake find Qt: the prebuilt one the Intel leg installed
+          # (install-qt-action exports QT_ROOT_DIR), else the keg-only
+          # Homebrew qt@6.
+          if [ -n "${QT_ROOT_DIR:-}" ]; then
+            export CMAKE_PREFIX_PATH="${QT_ROOT_DIR}:${CMAKE_PREFIX_PATH:-}"
+          else
+            export CMAKE_PREFIX_PATH="$(brew --prefix qt@6):${CMAKE_PREFIX_PATH:-}"
+          fi
           # Pass the resolved release version explicitly so the in-app
           # version (title bar, --version, update check) can never fall back
           # to "dev-<sha>" on a release build (this shipped v1.0.8 as
@@ -1131,7 +1163,36 @@ jobs:
           EOF
 
           # Bundle Qt frameworks into the .app so it's self-contained.
-          macdeployqt "dist/FLAC-Chop.app"
+          MACDEPLOYQT="macdeployqt"
+          if [ -n "${QT_ROOT_DIR:-}" ] && [ -x "${QT_ROOT_DIR}/bin/macdeployqt" ]; then
+            MACDEPLOYQT="${QT_ROOT_DIR}/bin/macdeployqt"
+          fi
+          "$MACDEPLOYQT" "dist/FLAC-Chop.app"
+          # Keep only this leg's architecture of anything that arrived fat.
+          # Qt's own binaries (the Intel leg) are universal, and the
+          # universal job merges one single-arch stage per architecture:
+          # lipo refuses two inputs that both hold an arm64 slice. A thinned
+          # slice keeps the signature it had; the universal job re-signs
+          # everything after the merge. Homebrew's Qt is already thin, so
+          # this does nothing on the arm64 leg.
+          find "dist/FLAC-Chop.app" -type f -print0 \
+            | while IFS= read -r -d "" f; do
+                case "$(file -b "$f")" in *"Mach-O universal"*) ;; *) continue ;; esac
+                lipo "$f" -thin "${{ matrix.arch }}" -output "$f.thin"
+                chmod u+w "$f"
+                cat "$f.thin" > "$f"
+                rm -f "$f.thin"
+              done
+          # ...and prove it: nothing in the stage may hold another architecture.
+          find "dist/FLAC-Chop.app" -type f -print0 \
+            | while IFS= read -r -d "" f; do
+                case "$(file -b "$f")" in *Mach-O*) ;; *) continue ;; esac
+                ARCHS="$(lipo -archs "$f")"
+                if [ "$ARCHS" != "${{ matrix.arch }}" ]; then
+                  echo "::error::$f holds '$ARCHS', expected only ${{ matrix.arch }}"
+                  exit 1
+                fi
+              done
           # Bundle SoX and the copy-in ld-compress-ng CLI (Metal backend) into
           # MacOS/ — the core finds both beside the app exe (it also probes
           # Contents/Resources/bin) — and make them self-contained:
@@ -1226,8 +1287,9 @@ jobs:
 
           # Lipo-merge the Mach-O binaries; copy non-binary files from arm64.
           #
-          # The two architectures are built from separate Homebrew bottle
-          # sets, and those drift apart: on the v1.2.0 tag run arm64 bundled
+          # The two architectures are built from separate library sets (the
+          # arm64 leg from Homebrew bottles; the x86_64 leg from Qt's own
+          # binaries plus Homebrew for SoX/FLAC), and those drift apart: on the v1.2.0 tag run arm64 bundled
           # libcrypto.4 / libssl.4 / libicu*.79 while x86_64 bundled
           # libcrypto.3 / libssl.3 / libicu*.78 (plus libjasper, liblcms2,
           # libmng). Demanding the same file on both sides failed the merge
