@@ -59,11 +59,27 @@ failing with SoX's `no handler for detected file type`.
 | **DdD/ld-decode packed 10-bit `.lds`** (4 samples per 5 bytes, mono, centre 512 — the format `ld-lds-converter` unpacks) | extension | the 40 MSPS ld-decode format rate (an `<n>msps` hint overrides); totals exact from the file size |
 | Native FLAC (`.flac`, any file starting with the `fLaC` magic) | header + magic | header (RF /1000 rule applies) |
 | **Ogg FLAC** (`.ldf`, `.oga`, `.raw.oga`, `.ogg` — any file starting with `OggS` + a FLAC mapping header) | magic, never the extension | header (RF /1000 rule applies); length from the last Ogg page |
-| PCM WAV (`.wav`) | header | header: audio rate as-is; >1 MHz = real RF rate; else /1000 |
+| PCM WAV (`.wav`): RIFF, RF64, BW64; Sony Wave64 (`.w64`) | header | header: audio rate as-is; >1 MHz = real RF rate; else /1000 |
 | headerless raw PCM `.u8` `.u16` `.s8` `.s16` (also `.r8`/`.r16`, the reversed `.8u`/`.8s`/`.16u`/`.16s`, and `.raw`/`.bin`/`.pcm`) | extension | filename only: an `<n>msps` hint (e.g. `..._8-bit_20msps.u8`) is REQUIRED |
 
-- Unknown extensions with a `fLaC`, `OggS` or `RIFF` magic header are detected
+- Unknown extensions with a `fLaC`, `OggS`, `RIFF`, `RF64`, `BW64` or Wave64 magic header are detected
   by sniffing the first bytes of the file, so renamed captures just work.
+
+- **WAVs longer than 4 GiB** are read at their real length. A plain WAV
+  header holds a 32-bit size, so a long capture is saved as RF64/BW64 (the
+  real size sits in its `ds64` chunk) or as a plain WAV whose size field is
+  wrong: wrapped past 4 GiB (SoX writes this), `0xFFFFFFFF` (ffmpeg, piped
+  writers) or `0` (a capture that was never finalized). FLAC-Chop works the
+  real length out from the file, says so in a warning, and feeds SoX the
+  audio straight from the data chunk, so the whole capture is converted and
+  cuts past 4 GiB land on the right samples. Sony Wave64 (`.w64`, 64-bit
+  sizes throughout) is read the same way: the bundled SoX has no reader for
+  it, so its audio is always fed from the data chunk.
+
+- **WAV sample formats**: 8/16/24-bit integer PCM converts bit-perfectly.
+  A 32-bit WAV is stored as 24-bit FLAC (the most SoX's FLAC writer holds):
+  the probe warns, and verify reports a skip instead of a PASS, so keep the
+  source. Float WAVs are refused.
 
 - **`.ldf` files are Ogg-wrapped FLAC** (decode's legacy`ld-compress` runs
   `ffmpeg … -acodec flac -f ogg`), not native FLAC. FLAC-Chop reads them with
@@ -171,13 +187,16 @@ A Rust core reads the file metadata directly (no `soxi`/`ffprobe` shell-out) and
   raw PCM), the output FLAC is decoded and compared against the source
   sample-for-sample. `verify: PASS (N samples, bit-perfect) — safe to delete
   the source` in the finish notes is the green light that the output is a
-  proven bit-perfect replacement. A mismatch is a loud warning (do NOT
-  delete the source). Processed conversions (rate/bit-depth changed)
+  proven bit-perfect replacement of the WHOLE source. A PASS on a partial
+  cut says the cut matches and to keep the source, because the source holds
+  more than the cut. A mismatch is a loud warning (do NOT delete the
+  source), and the CLI exits 1. Processed conversions (rate/bit-depth changed)
   intentionally transform the samples and report a skip instead — keep the
   source. The core never deletes sources on its own; the Batch tab's opt-in
   "Delete source after PASS verify" checkbox automates exactly that verdict —
-  a permanent delete only on a proven bit-perfect PASS (never on a skip,
-  failure, or cancel), and only while Verify output is on. GUI checkbox in the
+  a permanent delete only on a proven bit-perfect PASS of the whole source
+  (never on a partial cut, a skip, failure, or cancel), and only while
+  Verify output is on. GUI checkbox in the
   Output Processing box; the Batch and Sync Edit tabs carry their own verify
   checkboxes — each job's verdict shows under its "Done in …" row status
   (failed verdicts flagged) and the run summary appends
@@ -370,8 +389,8 @@ flac-chop --version
   `--in`/`--out` (interpreted per `--units`). A bare positional file
   (`flac-chop file.flac`) opens the GUI pre-loaded the same way.
 
-Exit codes: `0` = ok, `1` = pipeline error (reason on stderr), `2` = usage
-error.
+Exit codes: `0` = ok, `1` = pipeline error or a FAILED verify (reason on
+stderr), `2` = usage error.
 
 ### True 12-bit FLAC output
 

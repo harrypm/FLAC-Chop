@@ -13,7 +13,7 @@
 //! WAV header, then fall back to the caller's frame scan.
 
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Extract the capture base prefix: everything up to and including the first
@@ -91,67 +91,24 @@ fn parse_log_duration(text: &str) -> Option<f64> {
     None
 }
 
-/// Parse a RIFF/WAVE header from `path` and return the duration in seconds.
-/// Walks the chunk list with seeks, so `bext` (Broadcast WAV), `LIST`, `JUNK`
-/// and other pre-`data` chunks of any size are handled. Handles the common PCM
-/// case; returns None for RF64, unfinalized/streamed data sizes (0 or
-/// 0xFFFFFFFF), or anything it can't make sense of (the caller falls back to
-/// another source). Only chunk headers and the 16-byte fmt body are read, so
-/// even a multi-GB WAV is cheap to probe.
+/// The duration in seconds of the WAV at `path`, from its header (the shared
+/// reader, [`crate::wav::read_info`]: plain RIFF, RF64 and BW64, any chunks
+/// before `data`, and a 32-bit size that wrapped past 4 GiB — a companion
+/// audio WAV of a long tape is exactly the file that does). Returns None for
+/// a header with no size at all (0 or 0xFFFFFFFF: a streamed or interrupted
+/// recording, whose length says nothing reliable about the capture) and for
+/// anything that is not PCM WAV — the caller falls back to another source.
+/// Only chunk headers are read, so even a multi-GB WAV is cheap to probe.
 fn parse_wav_duration(path: &Path) -> Option<f64> {
-    let mut f = fs::File::open(path).ok()?;
-    let mut riff = [0u8; 12];
-    f.read_exact(&mut riff).ok()?;
-    if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
-        return None; // not a plain RIFF WAVE (RF64 etc. unsupported here)
-    }
-    let mut sample_rate: Option<u32> = None;
-    let mut channels: Option<u16> = None;
-    let mut bits_per_sample: Option<u16> = None;
-    let mut data_size: Option<u64> = None;
-    // Bound the walk: no sane WAV has hundreds of chunks before `data`.
-    for _ in 0..256 {
-        let mut hdr = [0u8; 8];
-        if f.read_exact(&mut hdr).is_err() {
-            break; // clean EOF before a data chunk
-        }
-        let id = [hdr[0], hdr[1], hdr[2], hdr[3]];
-        let sz = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-        if &id == b"fmt " {
-            if sz < 16 {
-                return None; // malformed fmt chunk
-            }
-            let mut fmt = [0u8; 16];
-            f.read_exact(&mut fmt).ok()?;
-            channels = Some(u16::from_le_bytes([fmt[2], fmt[3]]));
-            sample_rate = Some(u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]));
-            bits_per_sample = Some(u16::from_le_bytes([fmt[14], fmt[15]]));
-            // Skip any fmt extension plus the word-alignment pad byte.
-            let rest = (sz as u64 - 16) + u64::from(sz & 1);
-            f.seek(SeekFrom::Current(rest as i64)).ok()?;
-        } else if &id == b"data" {
-            // 0 or 0xFFFFFFFF means the writer never finalized the header
-            // (streamed / interrupted capture) — the size is meaningless.
-            if sz == 0 || sz == u32::MAX {
-                return None;
-            }
-            data_size = Some(u64::from(sz));
-            break; // data is what we came for; no need to walk further
-        } else {
-            // Any other chunk (JUNK, LIST, bext, fact, …): skip body + pad.
-            let skip = u64::from(sz) + u64::from(sz & 1);
-            f.seek(SeekFrom::Current(skip as i64)).ok()?;
-        }
-    }
-    let sr = sample_rate? as f64;
-    let ch = channels? as f64;
-    let bps = bits_per_sample? as f64;
-    let ds = data_size? as f64;
-    if sr <= 0.0 || ch <= 0.0 || bps <= 0.0 {
+    let w = crate::wav::read_info(path).ok()?;
+    if w.size_from == crate::wav::SizeFrom::EndOfFile {
         return None;
     }
-    let frames = ds / (ch * (bps / 8.0));
-    Some(frames / sr)
+    let frame_bytes = w.frame_bytes();
+    if w.sample_rate == 0 || frame_bytes == 0 || w.data_len == 0 {
+        return None;
+    }
+    Some(w.frames() as f64 / f64::from(w.sample_rate))
 }
 
 /// Sibling files in `dir` whose stem starts with `base` and end in `ext`.
@@ -200,11 +157,13 @@ pub fn companion_duration(rf_path: &Path) -> Option<f64> {
         }
     }
 
-    // 2) WAV header.
-    for wav in siblings_with_ext(dir, base, "wav") {
-        if let Some(secs) = parse_wav_duration(&wav) {
-            if secs > 0.0 {
-                return Some(secs);
+    // 2) WAV header (a long capture's audio may be Sony Wave64).
+    for ext in ["wav", "w64"] {
+        for wav in siblings_with_ext(dir, base, ext) {
+            if let Some(secs) = parse_wav_duration(&wav) {
+                if secs > 0.0 {
+                    return Some(secs);
+                }
             }
         }
     }
@@ -271,7 +230,11 @@ mod tests {
         v.extend_from_slice(&16u16.to_le_bytes()); // bits
         v.extend_from_slice(b"data");
         v.extend_from_slice(&data_size.to_le_bytes());
-        // parser never reads the data body, so we can omit it
+        // The audio itself (silence). The reader never trusts a size past
+        // the end of the file, so a header-only file reads as empty. The
+        // "no size" markers (0, 0xFFFFFFFF) get a token body.
+        let body = if data_size == 0 || data_size == u32::MAX { 4000 } else { data_size as usize };
+        v.extend(std::iter::repeat(0u8).take(body));
         v
     }
 
@@ -318,6 +281,34 @@ mod tests {
         assert_eq!(parse_wav_duration(&p0), None);
         let pf = write_temp("fc_test_unfinf.wav", &make_wav(&[], u32::MAX));
         assert_eq!(parse_wav_duration(&pf), None);
+    }
+
+    #[test]
+    fn wav_duration_rf64() {
+        // An RF64 companion used to yield nothing (only `RIFF` was read).
+        use crate::wav::testwav::{rf64_header, temp_path};
+        let p = temp_path("fc_test_companion_rf64");
+        let mut bytes = rf64_header(b"RF64", 48_000, 16, 2, 192_000);
+        bytes.extend(std::iter::repeat(0u8).take(192_000));
+        fs::write(&p, &bytes).unwrap();
+        let d = parse_wav_duration(&p).unwrap();
+        let _ = fs::remove_file(&p);
+        assert!((d - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn wav_duration_past_4gib_is_not_the_wrapped_size() {
+        // The companion audio of a long tape, as SoX writes it: 4.8 GB of
+        // 48 kHz 16-bit stereo (6 h 56 m 40 s) whose 32-bit size wrapped to
+        // 505 MB. The wrapped size used to be believed — 43.8 minutes.
+        use crate::wav::testwav::{riff_header, temp_path, write_sparse};
+        let big: u64 = 4_800_000_000;
+        let p = temp_path("fc_test_companion_wrap");
+        let hdr = riff_header(48_000, 16, 2, (big % (1 << 32)) as u32);
+        write_sparse(&p, &hdr, hdr.len() as u64 + big, &[]);
+        let d = parse_wav_duration(&p).unwrap();
+        let _ = fs::remove_file(&p);
+        assert!((d - 25_000.0).abs() < 1e-6, "got {d} s");
     }
 
     #[test]

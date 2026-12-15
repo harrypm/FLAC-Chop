@@ -1110,6 +1110,84 @@ fn make_flac_stream_feed(in_path: &str, start_samples: u64) -> Result<(Feed, u64
     ))
 }
 
+/// The SoX input options for WAV sample data fed on stdin as headerless
+/// PCM: what SoX would have taken from the WAV header itself. 8-bit WAV is
+/// unsigned, everything wider is signed little-endian. A real-rate RF WAV
+/// (header above 1 MHz) is pinned to the /1000 convention, exactly as
+/// [`sox_input_args`] pins it when SoX reads the file.
+#[cfg_attr(feature = "static-sox", allow(dead_code))] // the CLI backend's; unit-tested in both
+fn wav_raw_input_args(w: &crate::wav::WavInfo, opts: &ChopOptions) -> Vec<String> {
+    let (real, _) = crate::rate::resolve_wav_rate(u64::from(w.sample_rate));
+    let rate = if opts.is_rf && real > 1_000_000.0 {
+        (real / 1000.0).to_string()
+    } else {
+        w.sample_rate.to_string()
+    };
+    let mut args = vec![
+        "-t".to_string(),
+        "raw".to_string(),
+        "-e".to_string(),
+        if w.bits == 8 { "unsigned-integer" } else { "signed-integer" }.to_string(),
+        "-b".to_string(),
+        w.bits.to_string(),
+        "-c".to_string(),
+        w.channels.to_string(),
+        "-r".to_string(),
+        rate,
+    ];
+    if w.bits > 8 {
+        args.push("-L".to_string()); // WAV sample data is little-endian
+    }
+    args
+}
+
+#[cfg(not(feature = "static-sox"))]
+/// Build the stdin feeder for a WAV that SoX's own reader cannot be handed:
+/// the bytes of the cut window, straight from the data chunk, as the
+/// headerless PCM [`wav_raw_input_args`] describes. The stream starts exactly
+/// at `start_samples` (a seek: nothing before the cut is read) and ends with
+/// the window, or with the data if that comes first.
+///
+/// Why SoX cannot simply read the file ([`crate::wav`], measured on 14.4.2):
+/// past 4 GiB a plain WAV header holds a size that is wrapped, 0xFFFFFFFF or
+/// 0, and SoX ends the audio at the wrapped length, one frame short of
+/// 4 GiB, or before the first sample. RF64/BW64 it reads — but one path for
+/// every WAV whose header is not simply right does not depend on what a
+/// given SoX build makes of it. Sony Wave64 the bundled SoX cannot read at
+/// all.
+fn make_wav_raw_feed(
+    in_path: &str,
+    w: &crate::wav::WavInfo,
+    start_samples: u64,
+    length_samples: u64,
+) -> Result<Feed, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let frame_bytes = w.frame_bytes();
+    if frame_bytes == 0 {
+        return Err("WAV: zero-size frames (bad fmt chunk)".to_string());
+    }
+    let start_byte = start_samples
+        .checked_mul(frame_bytes)
+        .ok_or("cut start out of range")?;
+    // Whole frames only, and never past the data span (a trailing tag chunk
+    // is not audio).
+    if start_byte >= w.data_len {
+        return Err(format!(
+            "the cut starts at sample {start_samples}, past the end of the audio ({} samples)",
+            w.frames()
+        ));
+    }
+    let available = w.data_len.saturating_sub(start_byte) / frame_bytes * frame_bytes;
+    let want = length_samples.saturating_mul(frame_bytes).min(available);
+    let mut f = std::fs::File::open(in_path).map_err(|e| format!("open failed: {e}"))?;
+    f.seek(SeekFrom::Start(w.data_offset.saturating_add(start_byte)))
+        .map_err(|e| format!("seek failed: {e}"))?;
+    let mut window = f.take(want);
+    Ok(Box::new(move |stdin: &mut std::process::ChildStdin| {
+        pump_bytes(&mut window, stdin, "WAV data").map(|_| ())
+    }))
+}
+
 #[cfg(not(feature = "static-sox"))]
 /// Where a streamed `.lds` cut starts and what it feeds.
 struct LdsFeedPlan {
@@ -1492,6 +1570,18 @@ fn chop_native_input_ex(
     // frame stream): it cannot know the input length, which changes how a
     // window that runs past the end shows up (see `validate_cut_output`).
     let mut fed_from_flac = twelve_bit_source.is_some();
+    // A WAV whose header SoX's own reader cannot be trusted with — RF64/BW64,
+    // Sony Wave64 (no SoX reader at all), or a plain WAV past 4 GiB whose 32-bit size is wrapped, 0xFFFFFFFF or
+    // 0 (see `crate::wav`): its samples are fed to SoX from the data chunk
+    // instead. An ordinary WAV (None here) is read by SoX as before, and so
+    // is one this reader cannot parse — SoX then reports it in its own words.
+    let wav_fed = if ext_feed.is_none() && in_fmt == InputFormat::Wav {
+        crate::wav::read_info(Path::new(in_path))
+            .ok()
+            .filter(|w| !w.sox_reads_same_span())
+    } else {
+        None
+    };
     let (in_args, sox_input, stdin_feed): (Vec<String>, String, Option<Feed>) = match ext_feed {
         // A caller-provided stdin stream (the packed-.lds path): the input is
         // stdin ("-") with the caller's raw-s16 input args.
@@ -1570,6 +1660,38 @@ fn chop_native_input_ex(
                         Ok(a) => (a, in_path.to_string(), None),
                         Err(e) => return ChopResult { ok: false, exit_code: -1, stderr: e },
                     },
+                }
+            }
+            None if wav_fed.is_some() => {
+                let w = wav_fed.as_ref().unwrap();
+                // The feed hands SoX integer PCM. Float or compressed data
+                // behind a header like this cannot be described to it.
+                if w.pcm_tag != 1 || !matches!(w.bits, 8 | 16 | 24 | 32) {
+                    return ChopResult {
+                        ok: false,
+                        exit_code: -1,
+                        stderr: format!(
+                            "this WAV's header cannot be read by SoX ({}) and its audio is not integer PCM (format {}, {}-bit), so it cannot be fed directly either",
+                            w.size_note
+                                .clone()
+                                .unwrap_or_else(|| format!("a {} container", w.container_name())),
+                            w.pcm_tag,
+                            w.bits
+                        ),
+                    };
+                }
+                match make_wav_raw_feed(in_path, w, start_samples, length_samples) {
+                    Ok(feed) => {
+                        // The stream starts at the cut itself.
+                        stream_first = start_samples;
+                        if let Some(why) = &w.size_note {
+                            reach_note = format!(
+                                "note: {why}; the cut was read straight from the WAV's data chunk"
+                            );
+                        }
+                        (wav_raw_input_args(w, &opts), "-".to_string(), Some(feed))
+                    }
+                    Err(e) => return ChopResult { ok: false, exit_code: -1, stderr: e },
                 }
             }
             None => match sox_input_args(in_fmt, in_path, &opts) {
@@ -2110,7 +2232,24 @@ fn in_hints_for(
                     .to_string(),
             )
         }
-        InputFormat::Wav => match (opts.is_rf, wav_header_real_rate(in_path)?) {
+        InputFormat::Wav => match (opts.is_rf, {
+            // libSoX reads the file itself here and cannot be given the real
+            // length of a plain WAV whose 32-bit size is wrapped or missing
+            // (past 4 GiB — see `crate::wav`); the shell-out backend feeds
+            // those from the data chunk. RF64/BW64 libSoX reads natively.
+            if let Ok(w) = crate::wav::read_info(Path::new(in_path)) {
+                if w.w64 {
+                    return Err("Sony Wave64 is not read by this in-process (static-sox) build; cut this file with the standard build".to_string());
+                }
+                if !w.rf64 && !w.sox_reads_same_span() {
+                    return Err(format!(
+                        "{} — this in-process (static-sox) build reads WAV through libSoX, which stops at the header's size; cut this file with the standard build",
+                        w.size_note.as_deref().unwrap_or("WAV header size is not usable")
+                    ));
+                }
+            }
+            wav_header_real_rate(in_path)?
+        }) {
             (true, Some(real)) if real > 1_000_000.0 => Some(InHints {
                 signal: sox_ffi::sox_signalinfo_t {
                     rate: real / 1000.0,
@@ -3369,10 +3508,20 @@ fn verify_after_conversion(
                 length_samples,
             );
             match outcome {
-                Ok(VerifyOutcome::Pass { samples }) => append_note(
+                // "safe to delete the source" is said only when the output
+                // holds ALL of the source. (It used to follow every PASS — a
+                // 1000-sample cut of a 7-hour capture included — and the
+                // Batch tab's delete-after-PASS acts on this line.)
+                Ok(VerifyOutcome::Pass { samples, whole_source: true }) => append_note(
                     r,
                     &format!(
                         "verify: PASS ({samples} samples, bit-perfect) — safe to delete the source"
+                    ),
+                ),
+                Ok(VerifyOutcome::Pass { samples, whole_source: false }) => append_note(
+                    r,
+                    &format!(
+                        "verify: PASS ({samples} samples, bit-perfect) — the cut matches the source exactly; the source holds more than this cut, keep it"
                     ),
                 ),
                 Ok(VerifyOutcome::Fail { samples, reason }) => append_note(
@@ -4592,6 +4741,324 @@ mod tests {
             .collect();
         assert_eq!(decode_all(out.to_str().unwrap()), want);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 16-bit stereo test audio (every sample distinct enough to place) and
+    /// its little-endian bytes.
+    #[cfg(not(feature = "static-sox"))]
+    fn wav_test_pcm(frames: usize) -> (Vec<i16>, Vec<u8>) {
+        let vals: Vec<i16> = (0..frames * 2)
+            .map(|i| (((i * 7919) % 60_000) as i32 - 30_000) as i16)
+            .collect();
+        let pcm = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        (vals, pcm)
+    }
+
+    /// Cut `[start, start + len)` frames out of the WAV at `src`; returns the
+    /// result and the decoded output.
+    #[cfg(not(feature = "static-sox"))]
+    fn cut_wav(src: &std::path::Path, tag: &str, start: u64, len: u64) -> (ChopResult, Vec<i32>) {
+        let out = src.with_extension(format!("{tag}.flac"));
+        let r = chop_with_options(
+            src.to_str().unwrap(),
+            out.to_str().unwrap(),
+            start,
+            len,
+            ChopOptions::default(),
+        );
+        let got = if r.ok { decode_all(out.to_str().unwrap()) } else { Vec::new() };
+        let _ = std::fs::remove_file(&out);
+        (r, got)
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    fn as_i32(vals: &[i16]) -> Vec<i32> {
+        vals.iter().map(|&v| i32::from(v)).collect()
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn an_rf64_wav_is_cut_and_verified() {
+        if !sox_available() {
+            eprintln!("skipping: no usable sox");
+            return;
+        }
+        // RF64 and BW64 (what long captures are saved as) were refused
+        // outright as an "unsupported file type".
+        let frames = 6000usize;
+        let (vals, pcm) = wav_test_pcm(frames);
+        for outer in [b"RF64", b"BW64"] {
+            let mut wav = crate::wav::testwav::rf64_header(outer, 48_000, 16, 2, pcm.len() as u64);
+            wav.extend_from_slice(&pcm);
+            let src = crate::wav::testwav::temp_path(&format!(
+                "fc_chop_{}",
+                String::from_utf8_lossy(outer)
+            ));
+            std::fs::write(&src, &wav).unwrap();
+
+            // A cut from the middle: exact, verified, and NOT called safe to
+            // delete (the source holds more than the cut).
+            let (r, got) = cut_wav(&src, "mid", 1000, 4000);
+            assert!(r.ok, "{}", r.stderr);
+            assert_eq!(got, as_i32(&vals[2000..10_000]));
+            assert!(
+                r.stderr.contains("verify: PASS (4000 samples, bit-perfect)"),
+                "notes: {}",
+                r.stderr
+            );
+            assert!(!r.stderr.contains("safe to delete"), "notes: {}", r.stderr);
+            assert!(!r.stderr.contains("warning:"), "notes: {}", r.stderr);
+
+            // The whole file: every frame, and safe to delete.
+            let (r, got) = cut_wav(&src, "all", 0, frames as u64);
+            assert!(r.ok, "{}", r.stderr);
+            assert_eq!(got, as_i32(&vals));
+            assert!(
+                r.stderr
+                    .contains("verify: PASS (6000 samples, bit-perfect) — safe to delete the source"),
+                "notes: {}",
+                r.stderr
+            );
+            let _ = std::fs::remove_file(&src);
+        }
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn a_long_24_bit_stereo_wav_verifies() {
+        if !sox_available() {
+            eprintln!("skipping: no usable sox");
+            return;
+        }
+        // More than 64 KiB of 24-bit samples: the verifier lost a byte at
+        // every read boundary and called this (correct) output FAILED.
+        let frames = 30_000usize;
+        let vals: Vec<i32> = (0..(frames * 2) as i32)
+            .map(|i| (i * 7919) % 8_000_000 - 4_000_000)
+            .collect();
+        let pcm: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()[..3].to_vec()).collect();
+        for fed in [false, true] {
+            // Read by SoX itself (a plain header) and fed from the data
+            // chunk (a size of 0): the same samples either way.
+            let mut wav = crate::wav::testwav::riff_header(
+                48_000,
+                24,
+                2,
+                if fed { 0 } else { pcm.len() as u32 },
+            );
+            wav.extend_from_slice(&pcm);
+            let src = crate::wav::testwav::temp_path(&format!("fc_chop_24bit_{fed}"));
+            std::fs::write(&src, &wav).unwrap();
+            let (r, got) = cut_wav(&src, "all", 0, frames as u64);
+            let _ = std::fs::remove_file(&src);
+            assert!(r.ok, "fed={fed}: {}", r.stderr);
+            assert!(got == vals, "fed={fed}: decoded output differs from the source");
+            assert!(
+                r.stderr
+                    .contains("verify: PASS (30000 samples, bit-perfect) — safe to delete the source"),
+                "fed={fed} notes: {}",
+                r.stderr
+            );
+        }
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn a_wav_with_fmt_after_data_is_cut() {
+        if !sox_available() {
+            eprintln!("skipping: no usable sox");
+            return;
+        }
+        // Legal, rare; SoX itself answers "Could not find data chunk".
+        let frames = 3000usize;
+        let (vals, pcm) = wav_test_pcm(frames);
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(4 + 8 + pcm.len() as u32 + 24).to_le_bytes());
+        wav.extend_from_slice(b"WAVEdata");
+        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm);
+        wav.extend_from_slice(&crate::wav::testwav::fmt_chunk(48_000, 16, 2));
+        let src = crate::wav::testwav::temp_path("fc_chop_data_first");
+        std::fs::write(&src, &wav).unwrap();
+        let (r, got) = cut_wav(&src, "all", 0, frames as u64);
+        let _ = std::fs::remove_file(&src);
+        assert!(r.ok, "{}", r.stderr);
+        assert_eq!(got, as_i32(&vals));
+        assert!(r.stderr.contains("safe to delete the source"), "notes: {}", r.stderr);
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn a_32_bit_wav_reports_the_24_bit_limit_not_a_failed_verify() {
+        if !sox_available() {
+            eprintln!("skipping: no usable sox");
+            return;
+        }
+        let frames = 2000usize;
+        let pcm: Vec<u8> = (0..(frames * 2) as i32)
+            .flat_map(|i| (i.wrapping_mul(1_000_003)).to_le_bytes())
+            .collect();
+        let mut wav = crate::wav::testwav::riff_header(48_000, 32, 2, pcm.len() as u32);
+        wav.extend_from_slice(&pcm);
+        let src = crate::wav::testwav::temp_path("fc_chop_32bit");
+        std::fs::write(&src, &wav).unwrap();
+        let (r, got) = cut_wav(&src, "all", 0, frames as u64);
+        let _ = std::fs::remove_file(&src);
+        assert!(r.ok, "{}", r.stderr);
+        assert_eq!(got.len(), frames * 2);
+        assert!(r.stderr.contains("verify: skipped"), "notes: {}", r.stderr);
+        assert!(r.stderr.contains("keep the source"), "notes: {}", r.stderr);
+        assert!(!r.stderr.contains("FAILED"), "notes: {}", r.stderr);
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn a_wave64_file_is_cut_and_verified() {
+        if !sox_available() {
+            eprintln!("skipping: no usable sox");
+            return;
+        }
+        // Sony Wave64 (.w64): SoX has no reader for it, so the audio is fed
+        // from the data chunk. Named .bin here: the container is recognized
+        // by its magic, not its extension.
+        let frames = 6000usize;
+        let (vals, pcm) = wav_test_pcm(frames);
+        let mut wav =
+            crate::wav::testwav::w64_header(48_000, 16, 2, pcm.len() as u64, pcm.len() as u64 + 24);
+        wav.extend_from_slice(&pcm);
+        let src = crate::wav::testwav::temp_path("fc_chop_w64").with_extension("bin");
+        std::fs::write(&src, &wav).unwrap();
+
+        let (r, got) = cut_wav(&src, "mid", 1000, 4000);
+        assert!(r.ok, "{}", r.stderr);
+        assert_eq!(got, as_i32(&vals[2000..10_000]));
+        assert!(
+            r.stderr.contains("verify: PASS (4000 samples, bit-perfect)"),
+            "notes: {}",
+            r.stderr
+        );
+        assert!(!r.stderr.contains("safe to delete"), "notes: {}", r.stderr);
+
+        let (r, got) = cut_wav(&src, "all", 0, frames as u64);
+        let _ = std::fs::remove_file(&src);
+        assert!(r.ok, "{}", r.stderr);
+        assert_eq!(got, as_i32(&vals));
+        assert!(
+            r.stderr
+                .contains("verify: PASS (6000 samples, bit-perfect) — safe to delete the source"),
+            "notes: {}",
+            r.stderr
+        );
+        assert!(!r.stderr.contains("warning:"), "notes: {}", r.stderr);
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn a_wav_with_an_unfinished_size_is_converted_whole() {
+        if !sox_available() {
+            eprintln!("skipping: no usable sox");
+            return;
+        }
+        // A capture that was never finalized stores 0 as its size, a piped
+        // one 0xFFFFFFFF. SoX reads nothing from the first and trusts the
+        // second; the audio is whatever follows the header, to the end of
+        // the file.
+        let frames = 6000usize;
+        let (vals, pcm) = wav_test_pcm(frames);
+        for (name, size) in [("zero", 0u32), ("ffff", u32::MAX)] {
+            let mut wav = crate::wav::testwav::riff_header(48_000, 16, 2, size);
+            wav.extend_from_slice(&pcm);
+            let src = crate::wav::testwav::temp_path(&format!("fc_chop_size_{name}"));
+            std::fs::write(&src, &wav).unwrap();
+
+            let (r, got) = cut_wav(&src, "all", 0, frames as u64);
+            assert!(r.ok, "{name}: {}", r.stderr);
+            assert_eq!(got, as_i32(&vals), "{name}");
+            assert!(
+                r.stderr.contains("read straight from the WAV's data chunk"),
+                "{name} notes: {}",
+                r.stderr
+            );
+            assert!(
+                r.stderr
+                    .contains("verify: PASS (6000 samples, bit-perfect) — safe to delete the source"),
+                "{name} notes: {}",
+                r.stderr
+            );
+
+            // A cut from the start of the audio (the case that wrote nothing).
+            let (r, got) = cut_wav(&src, "head", 0, 1500);
+            assert!(r.ok, "{name}: {}", r.stderr);
+            assert_eq!(got, as_i32(&vals[..3000]), "{name}");
+            assert!(!r.stderr.contains("safe to delete"), "{name} notes: {}", r.stderr);
+
+            // A start past the end is an error that says so.
+            let (r, _) = cut_wav(&src, "past", frames as u64 + 10, 100);
+            assert!(!r.ok);
+            assert!(r.stderr.contains("past the end of the audio"), "{name}: {}", r.stderr);
+            let _ = std::fs::remove_file(&src);
+        }
+    }
+
+    #[cfg(not(feature = "static-sox"))]
+    #[test]
+    fn a_cut_past_4gib_of_a_wrapped_wav_lands_on_the_real_position() {
+        if !sox_available() {
+            eprintln!("skipping: no usable sox");
+            return;
+        }
+        // SoX finishes a WAV longer than 4 GiB with the size wrapped modulo
+        // 2^32, and reads such a file back as the wrapped length: a 6 h 56 m
+        // capture came out 43 minutes long and "verified". Here the data is
+        // 2^32 + 4,000,000 bytes (a sparse file) and the header says
+        // 4,000,000; the last 4000 frames are real audio, and the cut asks
+        // for exactly them.
+        let tail_frames = 4000usize;
+        let (vals, pcm) = wav_test_pcm(tail_frames);
+        let data_len: u64 = (1u64 << 32) + 4_000_000;
+        let header = crate::wav::testwav::riff_header(48_000, 16, 2, 4_000_000);
+        let src = crate::wav::testwav::temp_path("fc_chop_wrapped");
+        crate::wav::testwav::write_sparse(&src, &header, header.len() as u64 + data_len, &pcm);
+        let total_frames = data_len / 4;
+        let start = total_frames - tail_frames as u64;
+
+        let (r, got) = cut_wav(&src, "tail", start, tail_frames as u64);
+        let _ = std::fs::remove_file(&src);
+        assert!(r.ok, "{}", r.stderr);
+        assert_eq!(got, as_i32(&vals));
+        assert!(r.stderr.contains("wrapped past 4 GiB"), "notes: {}", r.stderr);
+        assert!(
+            r.stderr.contains("verify: PASS (4000 samples, bit-perfect)"),
+            "notes: {}",
+            r.stderr
+        );
+        assert!(!r.stderr.contains("safe to delete"), "notes: {}", r.stderr);
+    }
+
+    #[test]
+    fn raw_wav_feed_is_described_to_sox_from_the_header() {
+        let mut wav = crate::wav::testwav::riff_header(44_100, 24, 2, 0);
+        wav.extend_from_slice(&[0u8; 600]);
+        let src = crate::wav::testwav::temp_path("fc_chop_rawargs24");
+        std::fs::write(&src, &wav).unwrap();
+        let w = crate::wav::read_info(&src).unwrap();
+        let _ = std::fs::remove_file(&src);
+        assert_eq!(
+            wav_raw_input_args(&w, &ChopOptions::default()),
+            ["-t", "raw", "-e", "signed-integer", "-b", "24", "-c", "2", "-r", "44100", "-L"]
+        );
+
+        // 8-bit WAV is unsigned and has no byte order.
+        let mut wav = crate::wav::testwav::riff_header(8000, 8, 1, 0);
+        wav.extend_from_slice(&[0x80u8; 100]);
+        let src = crate::wav::testwav::temp_path("fc_chop_rawargs8");
+        std::fs::write(&src, &wav).unwrap();
+        let w = crate::wav::read_info(&src).unwrap();
+        let _ = std::fs::remove_file(&src);
+        assert_eq!(
+            wav_raw_input_args(&w, &ChopOptions::default()),
+            ["-t", "raw", "-e", "unsigned-integer", "-b", "8", "-c", "1", "-r", "8000"]
+        );
     }
 
     #[test]

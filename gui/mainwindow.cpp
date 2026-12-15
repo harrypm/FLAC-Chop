@@ -372,7 +372,7 @@ MainWindow::MainWindow(QWidget* parent)
     // source. Processed conversions (rate/bit-depth) report a skip instead.
     m_verifyCheck = new QCheckBox(tr("Verify output (bit-perfect, before deleting the source)"), outBox);
     m_verifyCheck->setChecked(true);
-    m_verifyCheck->setToolTip(tr("After a PLAIN conversion (keep source rate + depth) from .lds/WAV/raw, decode the output and compare every sample against the source. PASS proves the output is a bit-perfect replacement — safe to delete the source. Processed conversions (rate/bit-depth changed) cannot be bit-perfect and report a skip — keep the source."));
+    m_verifyCheck->setToolTip(tr("After a PLAIN conversion (keep source rate + depth) from .lds/WAV/raw, decode the output and compare every sample against the source. PASS proves the output matches the source exactly; when it covers the whole source it is a bit-perfect replacement — safe to delete the source (a partial cut says to keep it). Processed conversions (rate/bit-depth changed) cannot be bit-perfect and report a skip — keep the source."));
     outLay->addRow(tr("Output mode:"), m_outputModeCombo);
     outLay->addRow(tr("Bit-depth:"), m_outputBitsCombo);
     outLay->addRow(QString(), m_basicFilterCheck);
@@ -655,7 +655,7 @@ MainWindow::MainWindow(QWidget* parent)
                 } else if (autoBrowse == QByteArrayLiteral("multi")) {
                     QFileDialog::getOpenFileNames(
                         this, tr("Add capture files to the queue"), QDir::homePath(),
-                        tr("RF captures (*.flac *.ldf *.oga *.ogg *.wav *.u8 *.u16 *.s8 *.s16 "
+                        tr("RF captures (*.flac *.ldf *.oga *.ogg *.wav *.w64 *.u8 *.u16 *.s8 *.s16 "
                            "*.r8 *.r16 *.8u *.8s *.16u *.16s *.raw *.bin *.pcm *.lds)"
                            ";;FLAC / Ogg FLAC files (*.flac *.ldf *.oga *.ogg);;All files (*)"));
                 } else {
@@ -847,7 +847,7 @@ void MainWindow::browse()
     const QString startDir = m_inPath.isEmpty() ? QDir::homePath() : QFileInfo(m_inPath).absolutePath();
     const QString fn = QFileDialog::getOpenFileName(
         this, tr("Select capture file"), startDir,
-        tr("RF captures (*.flac *.ldf *.oga *.ogg *.wav *.u8 *.u16 *.s8 *.s16 *.r8 *.r16 *.8u *.8s *.16u *.16s *.raw *.bin *.pcm *.lds)"
+        tr("RF captures (*.flac *.ldf *.oga *.ogg *.wav *.w64 *.u8 *.u16 *.s8 *.s16 *.r8 *.r16 *.8u *.8s *.16u *.16s *.raw *.bin *.pcm *.lds)"
            ";;FLAC / Ogg FLAC files (*.flac *.ldf *.oga *.ogg);;All files (*)"));
     if (fn.isEmpty())
         return;
@@ -1780,8 +1780,12 @@ void MainWindow::onChopFinished()
         // verify line pushed it past the label's height cap and it was the
         // clipped line (the reported "verify info is missing").
         QString verifyBrief;
-        if (verifyLine.startsWith(QLatin1String("verify: PASS")))
+        if (verifyLine.startsWith(QLatin1String("verify: PASS"))
+            && verifyLine.contains(QLatin1String("safe to delete the source")))
             verifyBrief = tr("verify: PASS — bit-perfect, safe to delete the source");
+        else if (verifyLine.startsWith(QLatin1String("verify: PASS")))
+            // A partial cut: proven exact, but the source holds more.
+            verifyBrief = tr("verify: PASS — bit-perfect cut, keep the source");
         else if (verifyLine.startsWith(QLatin1String("verify: skipped")))
             verifyBrief = tr("verify: skipped — not bit-perfect, keep the source");
         else if (verifyLine.startsWith(QLatin1String("verify: FAILED")))

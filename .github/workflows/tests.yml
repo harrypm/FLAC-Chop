@@ -9,6 +9,8 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+  # Run the three-platform cargo tests on any branch, on demand.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -123,3 +125,6 @@ jobs:
           cmake --build build-parity
           test -x build-parity/gui/flac-chop
           scripts/gui_cli_parity.sh build-parity/gui/flac-chop
+          # The same binary against the long-capture WAV containers
+          # (RF64/BW64, Wave64, unfinished sizes, long 24-bit).
+          bash scripts/wav-container-check.sh build-parity/gui/flac-chop "$(command -v sox)"

@@ -10,6 +10,8 @@
 //!  - [`lds`]: unpack DdD/ld-decode packed 10-bit `.lds` raw RF (the format
 //!    tbc-tools' ld-lds-converter handles) into the s16 stream the rest of
 //!    the pipeline consumes.
+//!  - [`wav`]: one reader for PCM WAV headers (RIFF, RF64, BW64), including
+//!    the sizes a plain WAV cannot hold once a capture passes 4 GiB.
 //!  - [`flacseek`]: find the FLAC frame holding a given sample by bisecting
 //!    the file — independent of STREAMINFO's 36-bit `total_samples`, which
 //!    long RF captures overflow.
@@ -32,6 +34,7 @@ pub mod streaminfo;
 pub mod vorbis;
 pub mod tags;
 pub mod verify;
+pub mod wav;
 
 #[cfg(feature = "static-sox")]
 pub mod sox_ffi;

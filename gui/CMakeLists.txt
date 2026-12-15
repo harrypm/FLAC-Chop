@@ -55,6 +55,7 @@ set(RUST_SOURCES
     "${CORE_DIR}/src/streaminfo.rs"
     "${CORE_DIR}/src/tags.rs"
     "${CORE_DIR}/src/vorbis.rs"
+    "${CORE_DIR}/src/wav.rs"
 )
 
 if(FLAC_CHOP_STATIC_SOX)
