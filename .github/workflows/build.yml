@@ -1402,14 +1402,26 @@ jobs:
           find "dist/FLAC-Chop.app/Contents/Frameworks" -maxdepth 1 -name "*.framework" -type d -print0 \
             | while IFS= read -r -d "" fw; do
                 name="$(basename "$fw" .framework)"
-                bin="$fw/Versions/Current/$name"
                 # Sign the framework executable directly. Signing the
                 # .framework bundle dir fails on some Qt6 frameworks with
                 # "bundle format is ambiguous"; signing the inner binary
                 # avoids that check. Skip data-only frameworks (no binary).
-                if [ -f "$bin" ]; then
-                  codesign --force --sign - "$bin"
-                fi
+                #
+                # Every Versions/<x>/ copy, not just Versions/Current: the
+                # stages arrive as artifacts, which store a symlink as a
+                # copy of its target, so Versions/A and Versions/Current are
+                # two separate files here — and the app loads
+                # Versions/A/<name>. Signing only Current left A with the
+                # signature it came with. For Homebrew's Qt that one was
+                # still good; Qt's own binaries (the x86_64 slices) carry
+                # Qt's signature, which bundling invalidates, and the app
+                # then died under Rosetta / on an Intel Mac with "code
+                # signature invalid" in QtWidgets.
+                for bin in "$fw"/Versions/*/"$name"; do
+                  if [ -f "$bin" ]; then
+                    codesign --force --sign - "$bin"
+                  fi
+                done
               done
           # Sign the bundled sox helper BEFORE the main executable. codesign
           # validates sibling Mach-Os in MacOS/ when signing the main exe and
