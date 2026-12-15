@@ -382,6 +382,16 @@ static int runCli(int argc, char* argv[])
         // generate via fc_generate_output_path with a renamed stem.
         QString outPath;
         const bool outIsDir = QFileInfo(outArg).isDir() || !outArg.endsWith(QStringLiteral(".flac"), Qt::CaseInsensitive);
+        // A name without .flac is taken as a directory to write into. An
+        // existing FILE of that name (the input given twice, a typo) cannot
+        // be one: say so here instead of letting SoX fail on
+        // "<file>/<stem>-cut.flac: Not a directory".
+        if (outIsDir && QFileInfo(outArg).isFile()) {
+            std::fprintf(stderr,
+                         "output error: %s is an existing file, not a directory — give a .flac file name or a directory to write into\n",
+                         qPrintable(outArg));
+            return 1;
+        }
         if (outIsDir) {
             // renamed stem reflecting the new rate/bits (MISRC convention)
             // MISRC convention (gui_settings.c): <base>_<B>-bit_<N>msps
@@ -436,12 +446,23 @@ static int runCli(int argc, char* argv[])
             // The notes carry their own prefixes (note:/warning:) — print
             // each line indented once instead of prefixing them all again
             // (the old form printed "note: note: …").
+            bool verifyFailed = false;
             if (r.stderr_buf[0]) {
                 const QString notes = QString::fromUtf8(r.stderr_buf).trimmed();
                 for (const QString& line : notes.split(QLatin1Char('\n'))) {
                     if (!line.trimmed().isEmpty())
                         std::printf("  %s\n", qPrintable(line));
+                    if (line.contains(QLatin1String("verify: FAILED")))
+                        verifyFailed = true;
                 }
+            }
+            // The file was written, but it is not what the source holds: a
+            // script that checks only the exit code must not take that for
+            // success (it used to get 0 here).
+            if (verifyFailed) {
+                std::fflush(stdout);
+                std::fprintf(stderr, "verify FAILED: the output does not match the source — keep the source\n");
+                return 1;
             }
             return 0;
         }
@@ -480,10 +501,12 @@ static int runCli(int argc, char* argv[])
         "       requires it; sox always streams. Partial cuts, rate/bit-depth\n"
         "       conversions, WAV, 16-bit raw, and non-40-MSPS captures use SoX.\n"
         "Verify: plain non-FLAC conversions (keep source rate+depth) decode the\n"
-        "       output and compare every sample against the source — PASS proves\n"
-        "       a bit-perfect replacement (safe to delete the source). On by\n"
-        "       default; --no-verify skips it.\n\n"
-        "Exit codes: 0 = ok, 1 = pipeline error (reason on stderr), 2 = usage error.\n",
+        "       output and compare every sample against the source — PASS on a\n"
+        "       whole-file conversion proves a bit-perfect replacement (safe to\n"
+        "       delete the source); PASS on a partial cut says to keep it. On\n"
+        "       by default; --no-verify skips it.\n\n"
+        "Exit codes: 0 = ok, 1 = pipeline error or a FAILED verify (reason on\n"
+        "       stderr), 2 = usage error.\n",
         FLAC_CHOP_VERSION);
     // --help / -h is a help request, not a usage error: exit 0. Anything
     // else that falls through to here IS a usage error (exit 2).

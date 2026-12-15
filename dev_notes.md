@@ -318,8 +318,10 @@ real_total_seconds : 5912.388  = 01:38:32.39
 - The GUI load of these files has NOT been confirmed end-to-end by the user at
   commit time; only the headless `probe_cli` path is verified above.
 - Companion inference covers sibling `.log` (with `duration=Ns`) and `.wav`
-  (RIFF header). RF64 WAVs and `.tbc.json` companions are not handled — those
-  fall through to the slow frame scan.
+  (RIFF, RF64 or BW64 header, read by the shared `core/src/wav.rs` reader; a
+  companion longer than 4 GiB gives its real length, not the wrapped 32-bit
+  one). `.tbc.json` companions are not handled — those fall through to the
+  slow frame scan.
 - The frame scan reads the whole file (I/O-heavy); it is the last-resort
   fallback only when no Vorbis tag and no companion exist.
 

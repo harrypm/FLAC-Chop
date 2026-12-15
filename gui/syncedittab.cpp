@@ -239,7 +239,7 @@ void SyncEditTab::addFilesDialog()
         : QFileInfo(m_inputs.last()).absolutePath();
     const QStringList files = QFileDialog::getOpenFileNames(
         this, tr("Add capture files to the set"), startDir,
-        tr("RF captures (*.flac *.ldf *.oga *.ogg *.wav *.u8 *.u16 *.s8 *.s16 *.r8 *.r16 *.8u *.8s *.16u *.16s *.raw *.bin *.pcm *.lds)"
+        tr("RF captures (*.flac *.ldf *.oga *.ogg *.wav *.w64 *.u8 *.u16 *.s8 *.s16 *.r8 *.r16 *.8u *.8s *.16u *.16s *.raw *.bin *.pcm *.lds)"
            ";;FLAC / Ogg FLAC files (*.flac *.ldf *.oga *.ogg);;All files (*)"));
     if (files.isEmpty())
         return;
@@ -993,7 +993,7 @@ void SyncEditTab::buildUi()
     m_overwriteCheck->setToolTip(tr("Unchecked: a file whose output already exists is skipped. Checked: the existing output is replaced."));
     m_verifyCheck = new QCheckBox(tr("Verify output (bit-perfect, before deleting sources)"), optBox);
     m_verifyCheck->setChecked(true);
-    m_verifyCheck->setToolTip(tr("After each PLAIN cut, decode the output and compare every sample against the source. PASS proves the output is a bit-perfect replacement — safe to delete the source file. Processed conversions (rate/bit-depth changed) report a skip instead — keep the source."));
+    m_verifyCheck->setToolTip(tr("After each PLAIN cut, decode the output and compare every sample against the source. PASS proves the cut matches the source exactly; only a cut that covers the whole source is called safe to delete. Processed conversions (rate/bit-depth changed) report a skip instead — keep the source."));
     optLay->addRow(QString(), m_parallelCheck);
     optLay->addRow(QString(), m_overwriteCheck);
     optLay->addRow(QString(), m_verifyCheck);

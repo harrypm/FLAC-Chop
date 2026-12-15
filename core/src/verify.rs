@@ -32,8 +32,11 @@ use crate::probe::InputFormat;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyOutcome {
     /// Every decoded output sample equals the corresponding source sample.
-    /// `samples` is the compared sample count.
-    Pass { samples: u64 },
+    /// `samples` is the compared sample count. `whole_source` says whether
+    /// that was ALL of the source (the window started at 0 and nothing was
+    /// left after it): only then is the output a replacement for it. A PASS
+    /// on a partial cut proves the cut, not that the source can go.
+    Pass { samples: u64, whole_source: bool },
     /// The decoded stream differs from the source: the first differing value
     /// pair, a decode error, or a length mismatch.
     Fail { samples: u64, reason: String },
@@ -58,77 +61,20 @@ struct WavFacts {
     data_len: u64,
 }
 
+/// The shared WAV reader's facts ([`crate::wav::read_info`]): the same data
+/// span the probe and the cutter use, so a capture past 4 GiB is compared in
+/// full. (Each of the three used to carry its own header walk, and all three
+/// believed a wrapped 32-bit size — which is how a conversion that kept 43
+/// minutes of a 7-hour WAV was verified as a PASS.)
 fn wav_facts(path: &Path) -> Result<WavFacts, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let file_size = std::fs::metadata(path)
-        .map_err(|e| format!("stat failed: {e}"))?
-        .len();
-    let mut f = std::fs::File::open(path).map_err(|e| format!("open failed: {e}"))?;
-    let mut riff = [0u8; 12];
-    f.read_exact(&mut riff).map_err(|e| format!("read failed: {e}"))?;
-    if &riff[..4] != b"RIFF" {
-        return Err("not a RIFF/WAV file (missing RIFF marker)".to_string());
-    }
-    if &riff[8..12] != b"WAVE" {
-        return Err("not a RIFF/WAV file (missing WAVE marker)".to_string());
-    }
-    let mut facts: Option<WavFacts> = None;
-    let mut data: Option<(u64, u64)> = None; // (offset, len)
-    // Walk the chunks by ABSOLUTE position. (The first version read the fmt
-    // fields and then skipped the chunk length again from where that left it
-    // — 16 bytes into the next chunk — so it stepped over the `data` header
-    // of every ordinary WAV and no WAV conversion could ever be verified:
-    // each one ended with "verify: could not run: WAV has no data chunk".)
-    let mut pos: u64 = 12;
-    while pos + 8 <= file_size && (facts.is_none() || data.is_none()) {
-        let mut hdr = [0u8; 8];
-        f.seek(SeekFrom::Start(pos))
-            .map_err(|e| format!("seek failed: {e}"))?;
-        f.read_exact(&mut hdr).map_err(|e| format!("read failed: {e}"))?;
-        let chunk_len = u64::from(u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]));
-        let body = pos + 8;
-        if &hdr[..4] == b"fmt " {
-            let mut buf = [0u8; 40];
-            let n = (chunk_len as usize).min(buf.len());
-            f.read_exact(&mut buf[..n])
-                .map_err(|e| format!("read failed: {e}"))?;
-            if n < 16 {
-                return Err("WAV fmt chunk is too short".to_string());
-            }
-            let mut audio_format = u16::from_le_bytes([buf[0], buf[1]]);
-            // WAVE_FORMAT_EXTENSIBLE (what SoX and most tools write for
-            // 24-bit and multichannel files): the real format is the first
-            // two bytes of the SubFormat GUID.
-            if audio_format == 0xFFFE && n >= 26 {
-                audio_format = u16::from_le_bytes([buf[24], buf[25]]);
-            }
-            facts = Some(WavFacts {
-                audio_format,
-                channels: u16::from_le_bytes([buf[2], buf[3]]),
-                bits: u16::from_le_bytes([buf[14], buf[15]]),
-                data_offset: 0,
-                data_len: 0,
-            });
-        } else if &hdr[..4] == b"data" {
-            // Streaming writers store 0 or 0xFFFFFFFF as the data size (they
-            // could not seek back): the data then runs to the end of the
-            // file. Never trust a size past EOF either.
-            let to_eof = file_size.saturating_sub(body);
-            let real_len = if chunk_len == 0 || chunk_len == u64::from(u32::MAX) {
-                to_eof
-            } else {
-                chunk_len.min(to_eof)
-            };
-            data = Some((body, real_len));
-        }
-        // Chunks are word-aligned (odd lengths carry a pad byte).
-        pos = body + chunk_len + (chunk_len & 1);
-    }
-    let mut facts = facts.ok_or_else(|| "WAV has no fmt chunk".to_string())?;
-    let (data_offset, data_len) = data.ok_or_else(|| "WAV has no data chunk".to_string())?;
-    facts.data_offset = data_offset;
-    facts.data_len = data_len;
-    Ok(facts)
+    let w = crate::wav::read_info(path)?;
+    Ok(WavFacts {
+        audio_format: w.pcm_tag,
+        channels: w.channels,
+        bits: w.bits,
+        data_offset: w.data_offset,
+        data_len: w.data_len,
+    })
 }
 
 /// A chunked byte-to-sample reader: reads from `start_offset`, converts every
@@ -149,32 +95,39 @@ fn sample_iter(
     let mut src = BufReader::with_capacity(1 << 20, src);
     let mut remaining = byte_budget;
     let mut buf = vec![0u8; 1 << 16];
+    // Bytes at the front of `buf` that belong to a sample the last read cut
+    // in two. They used to be thrown away: a read is 65536 bytes, which is
+    // not a multiple of 3, so every 24-bit WAV longer than one read lost a
+    // byte there, compared garbage from then on, and was reported as a
+    // FAILED verify although the output was right.
+    let mut carry = 0usize;
     let mut pending: std::collections::VecDeque<i32> = std::collections::VecDeque::new();
     Ok(Box::new(std::iter::from_fn(move || {
         loop {
             if let Some(v) = pending.pop_front() {
                 return Some(Ok(v));
             }
-            // How many whole frames fit in this read?
+            let room = buf.len() - carry;
             let want = match remaining {
-                Some(r) if r == 0 => return None,
-                Some(r) => r.min(buf.len() as u64) as usize,
-                None => buf.len(),
+                Some(r) if r == 0 => return None, // a trailing partial sample is dropped
+                Some(r) => r.min(room as u64) as usize,
+                None => room,
             };
-            match src.read(&mut buf[..want]) {
-                Ok(0) => return None, // EOF
+            match src.read(&mut buf[carry..carry + want]) {
+                Ok(0) => return None, // EOF (a trailing partial sample is dropped)
                 Ok(n) => {
                     if let Some(r) = &mut remaining {
                         *r -= n as u64;
                     }
-                    let whole = n / step;
-                    if whole == 0 {
-                        continue; // trailing partial frame: dropped
-                    }
+                    let have = carry + n;
+                    let whole = have / step;
                     for i in 0..whole {
                         pending.push_back(convert(&buf[i * step..i * step + step]));
                     }
+                    carry = have - whole * step;
+                    buf.copy_within(whole * step..have, 0);
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Some(Err(format!("read failed: {e}"))),
             }
         }
@@ -275,11 +228,23 @@ fn open_source(path: &Path, fmt: InputFormat, out_bits: u16) -> Result<Source, S
                     )))
                 }
             };
-            let _ = facts.channels; // interleaved order either way
+            // SoX's FLAC writer stores at most 24 bits: a 32-bit WAV comes
+            // out reduced, which is not a mismatch to hunt for but a known
+            // loss to name.
+            if facts.bits > out_bits {
+                return Ok(Source::Unsupported(format!(
+                    "a {}-bit WAV is stored as {out_bits}-bit FLAC (the most SoX's FLAC writer holds), so the low bits of every sample were dropped",
+                    facts.bits
+                )));
+            }
+            // Whole frames only: a file cut off mid-frame leaves a few bytes
+            // that are no part of any cut (the cutter drops them too), and
+            // they must not make a whole-file conversion look partial.
+            let frame_bytes = u64::from(facts.channels.max(1)) * step as u64;
             Ok(Source::Samples(sample_iter(
                 path,
                 facts.data_offset,
-                Some(facts.data_len),
+                Some(facts.data_len / frame_bytes * frame_bytes),
                 step,
                 convert,
             )?))
@@ -394,7 +359,10 @@ pub fn verify_conversion(
             },
         });
     }
-    Ok(VerifyOutcome::Pass { samples: count / channels })
+    // Anything left in the source after the window means the output is a
+    // cut OF it, not a copy of all of it.
+    let whole_source = start == 0 && source.next().is_none();
+    Ok(VerifyOutcome::Pass { samples: count / channels, whole_source })
 }
 
 #[cfg(test)]
@@ -498,6 +466,49 @@ mod tests {
                 let want: Vec<i32> = vals.iter().map(|&v| i32::from(v)).collect();
                 assert_eq!(got, want);
             }
+            Source::Unsupported(why) => panic!("unsupported: {why}"),
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn samples_split_across_two_reads_are_kept_whole() {
+        // 24-bit samples do not divide the 65536-byte read: the byte left
+        // over at the end of each read belongs to the next sample. It was
+        // dropped, so every 24-bit WAV longer than 64 KiB compared garbage
+        // from sample 21845 on and "FAILED" its verify.
+        let n = 60_000usize;
+        let vals: Vec<i32> = (0..n as i32).map(|i| (i * 7919) % 8_000_000 - 4_000_000).collect();
+        let pcm: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()[..3].to_vec()).collect();
+        let p = make_wav("fc_verify_wav_24_long", 24, 2, true, false, false, &pcm);
+        match open_source(&p, InputFormat::Wav, 24).unwrap() {
+            Source::Samples(it) => {
+                let got: Vec<i32> = it.map(|s| s.unwrap()).collect();
+                assert_eq!(got.len(), vals.len());
+                assert!(got == vals, "first difference at {:?}", got.iter().zip(&vals).position(|(a, b)| a != b));
+            }
+            Source::Unsupported(why) => panic!("unsupported: {why}"),
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_source_wider_than_the_output_is_a_named_skip_and_a_cut_off_frame_is_ignored() {
+        // 32-bit WAV into SoX's 24-bit FLAC: a known loss, not a mismatch.
+        let pcm: Vec<u8> = (0..400i32).flat_map(|i| (i * 1_000_003).to_le_bytes()).collect();
+        let p = make_wav("fc_verify_wav_32", 32, 1, true, false, false, &pcm);
+        match open_source(&p, InputFormat::Wav, 24).unwrap() {
+            Source::Unsupported(why) => assert!(why.contains("32-bit WAV"), "{why}"),
+            Source::Samples(_) => panic!("a 32-bit source was compared against a 24-bit output"),
+        }
+        let _ = std::fs::remove_file(&p);
+
+        // A stereo file cut off mid-frame: the odd sample is no part of the
+        // audio (and must not make a whole-file conversion look partial).
+        let pcm: Vec<u8> = (0..401i16).flat_map(|i| i.to_le_bytes()).collect();
+        let p = make_wav("fc_verify_wav_midframe", 16, 2, false, false, true, &pcm);
+        match open_source(&p, InputFormat::Wav, 16).unwrap() {
+            Source::Samples(it) => assert_eq!(it.count(), 400),
             Source::Unsupported(why) => panic!("unsupported: {why}"),
         }
         let _ = std::fs::remove_file(&p);

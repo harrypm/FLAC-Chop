@@ -339,7 +339,7 @@ void BatchTab::addFilesDialog()
         : QFileInfo(m_inputs.last()).absolutePath();
     const QStringList files = QFileDialog::getOpenFileNames(
         this, tr("Add capture files to the queue"), startDir,
-        tr("RF captures (*.flac *.ldf *.oga *.ogg *.wav *.u8 *.u16 *.s8 *.s16 *.r8 *.r16 *.8u *.8s *.16u *.16s *.raw *.bin *.pcm *.lds)"
+        tr("RF captures (*.flac *.ldf *.oga *.ogg *.wav *.w64 *.u8 *.u16 *.s8 *.s16 *.r8 *.r16 *.8u *.8s *.16u *.16s *.raw *.bin *.pcm *.lds)"
            ";;FLAC / Ogg FLAC files (*.flac *.ldf *.oga *.ogg);;All files (*)"));
     if (files.isEmpty())
         return;
@@ -789,8 +789,13 @@ void BatchTab::processQueue()
                                    // input itself (the pre-resolve already
                                    // re-routes outputs that would be an
                                    // input, but refuse regardless).
+                                   // ...and only when that PASS covered
+                                   // the WHOLE source: the core says "safe
+                                   // to delete the source" for exactly that
+                                   // case and nothing else.
                                    if (deleteAfterVerify
-                                       && res.verify.startsWith(QLatin1String("verify: PASS"))) {
+                                       && res.verify.startsWith(QLatin1String("verify: PASS"))
+                                       && res.verify.contains(QLatin1String("safe to delete the source"))) {
                                        const QString inCanon =
                                            QFileInfo(job.input).absoluteFilePath();
                                        const QString outCanon =

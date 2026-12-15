@@ -310,6 +310,11 @@ jobs:
           echo "cut holds $GOT samples (expected 20000)"
           [ "$GOT" = "20000" ]
           sudo rm -rf "$WORK"
+          # Long-capture WAV containers (RF64/BW64, Wave64, unfinished sizes)
+          # through the packaged binaries: FLAC-Chop feeds those to the
+          # bundled SoX on stdin.
+          bash scripts/wav-container-check.sh \
+            "$PWD/squashfs-root/usr/bin/flac-chop" "$BUNDLED"
           rm -rf squashfs-root
 
       - name: Upload Linux AppImage
@@ -657,6 +662,16 @@ jobs:
           $u = Start-Process -FilePath $unins -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
           if ($u.ExitCode -ne 0) { throw "installer: silent uninstall failed ($($u.ExitCode))" }
 
+      - name: Verify the packaged app cuts RF64 / Wave64 / unfinished WAVs
+        # The portable ZIP extracted by the step above, run for real: these
+        # containers are fed to the bundled sox.exe on stdin, which is the
+        # part that depends on Windows pipes and on the SoX in the package.
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$(cygpath -u "$RUNNER_TEMP")/portable-test"
+          bash scripts/wav-container-check.sh "$APP/flac-chop.exe" "$APP/sox.exe"
+
       - name: Upload Windows x86_64 portable ZIP + installer EXE
         uses: actions/upload-artifact@v6
         with:
@@ -953,6 +968,16 @@ jobs:
           if (-not (Test-Path $unins)) { throw "installer: uninstaller not found" }
           $u = Start-Process -FilePath $unins -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
           if ($u.ExitCode -ne 0) { throw "installer: silent uninstall failed ($($u.ExitCode))" }
+
+      - name: Verify the packaged app cuts RF64 / Wave64 / unfinished WAVs
+        # The portable ZIP extracted by the step above, run for real: these
+        # containers are fed to the bundled sox.exe on stdin, which is the
+        # part that depends on Windows pipes and on the SoX in the package.
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$(cygpath -u "$RUNNER_TEMP")/portable-test"
+          bash scripts/wav-container-check.sh "$APP/flac-chop.exe" "$APP/sox.exe"
 
       - name: Upload Windows arm64 portable ZIP + installer EXE
         uses: actions/upload-artifact@v6
@@ -1390,6 +1415,9 @@ jobs:
             GOT="$("$MACOS_DIR/sox" --i -s "$CUT_WORK/out.flac")"
             echo "universal app ($run_arch) cut holds $GOT samples (expected 20000)"
             [ "$GOT" = "20000" ]
+            # Long-capture WAV containers (RF64/BW64, Wave64, unfinished
+            # sizes), fed to the bundled SoX on stdin.
+            FC_RUN="$AS" bash scripts/wav-container-check.sh "$MACOS_DIR/FLAC-Chop" "$MACOS_DIR/sox"
           done
           rm -rf "$CUT_WORK"
 

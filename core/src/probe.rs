@@ -677,7 +677,9 @@ pub fn sniff_format(path: &Path) -> Result<InputFormat, String> {
                 .to_string(),
         );
     }
-    if n >= 12 && &magic[..4] == b"RIFF" && &magic[8..12] == b"WAVE" {
+    // RIFF, and the 64-bit forms a capture past 4 GiB is written as (RF64,
+    // BW64, Sony Wave64) — see [`crate::wav`].
+    if crate::wav::is_wave_magic(&magic[..n]) {
         return Ok(Wav);
     }
     let ext = path
@@ -713,81 +715,45 @@ pub fn sniff_format(path: &Path) -> Result<InputFormat, String> {
             Ok(InputFormat::U8)
         }
         _ => Err(format!(
-            "unsupported file type (extension .{ext}): expected FLAC (fLaC marker), WAV (RIFF), or raw u8/s8/u16/s16 RF data (also .8u/.8s/.16u/.16s/.pcm)"
+            "unsupported file type (extension .{ext}): expected FLAC (fLaC marker), WAV (RIFF, RF64 or Wave64), or raw u8/s8/u16/s16 RF data (also .8u/.8s/.16u/.16s/.pcm)"
         )),
     }
 }
 
-/// Parse a PCM RIFF/WAVE header. Returns
-/// `(sample_rate, bits_per_sample, channels, data_offset, data_len)`.
-/// Walks RIFF chunks (skipping unknown ones like JUNK/LIST/bext) to find
-/// `fmt ` and `data`, honouring the odd-chunk pad byte. Handles streaming
-/// writers that store 0 or 0xFFFFFFFF as the data size (clamped to EOF).
-fn parse_wav(path: &Path) -> Result<(u32, u16, u16, u64, u64), String> {
-    let file_size = std::fs::metadata(path)
-        .map_err(|e| format!("stat failed: {e}"))?
-        .len();
-    let mut f = File::open(path).map_err(|e| format!("open failed: {e}"))?;
-    let mut riff = [0u8; 12];
-    f.read_exact(&mut riff).map_err(|e| e.to_string())?;
-    if &riff[..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
-        return Err("not a RIFF/WAVE file".into());
+/// Read a PCM WAV header (plain RIFF, RF64 or BW64) through the shared
+/// reader ([`crate::wav::read_info`]) and check that it is a layout the
+/// pipeline handles: PCM, 8/16/24/32-bit, 1–8 channels. The reader works out
+/// how much audio the file really holds — a capture past 4 GiB stores a
+/// size its plain-WAV header cannot hold (wrapped, 0xFFFFFFFF or 0).
+fn parse_wav(path: &Path) -> Result<crate::wav::WavInfo, String> {
+    let w = crate::wav::read_info(path)?;
+    // Accept PCM (0x0001) and WAVE_FORMAT_EXTENSIBLE (0xFFFE) PCM.
+    if !(w.format_tag == 0x0001 || w.format_tag == 0xFFFE) {
+        return Err(format!(
+            "WAV fmt is not PCM (format tag 0x{:04x}) — only PCM WAV is supported",
+            w.format_tag
+        ));
     }
-    let mut fmt: Option<(u32, u16, u16)> = None; // (rate, bits, channels)
-    let mut data: Option<(u64, u64)> = None;     // (offset, len)
-    let mut pos: u64 = 12;
-    loop {
-        if fmt.is_some() && data.is_some() {
-            break;
-        }
-        if pos + 8 > file_size {
-            break;
-        }
-        let mut hdr = [0u8; 8];
-        f.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
-        f.read_exact(&mut hdr).map_err(|e| e.to_string())?;
-        let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
-        let body = pos + 8;
-        if &hdr[..4] == b"fmt " {
-            let mut buf = [0u8; 40];
-            let n = (len as usize).min(buf.len());
-            f.read_exact(&mut buf[..n]).map_err(|e| e.to_string())?;
-            let audio_format = u16::from_le_bytes([buf[0], buf[1]]);
-            let channels = u16::from_le_bytes([buf[2], buf[3]]);
-            let rate = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-            let bits = u16::from_le_bytes([buf[14], buf[15]]);
-            // Accept PCM (0x0001) and WAVE_FORMAT_EXTENSIBLE (0xFFFE) PCM.
-            if !(audio_format == 0x0001 || audio_format == 0xFFFE) {
-                return Err(format!(
-                    "WAV fmt is not PCM (format tag 0x{audio_format:04x}) — only PCM WAV is supported"
-                ));
-            }
-            if !matches!(bits, 8 | 16 | 24 | 32) || channels == 0 || channels > 8 {
-                return Err(format!(
-                    "WAV: unsupported PCM layout ({bits}-bit, {channels} ch) — expected 8/16/24/32-bit mono/stereo"
-                ));
-            }
-            fmt = Some((rate, bits, channels));
-        } else if &hdr[..4] == b"data" {
-            // Streaming writers store 0 or 0xFFFFFFFF as the data size; clamp
-            // the data span to EOF in every case.
-            let real_len = if len == 0 || len == u32::MAX as u64 {
-                file_size.saturating_sub(body)
-            } else {
-                len.min(file_size.saturating_sub(body))
-            };
-            data = Some((body, real_len));
-        }
-        // Advance past the chunk body + the odd-size pad byte.
-        pos = body + len + (len & 1);
+    // WAVE_FORMAT_EXTENSIBLE names the real format in its SubFormat: float
+    // (3) and the compressed ones are no more PCM there than in a plain fmt
+    // chunk, where they were always refused.
+    if !(w.pcm_tag == 0x0001 || w.pcm_tag == 0xFFFE) {
+        return Err(format!(
+            "WAV audio is not integer PCM (extensible SubFormat 0x{:04x}{}) — only PCM WAV is supported",
+            w.pcm_tag,
+            if w.pcm_tag == 3 { ", IEEE float" } else { "" }
+        ));
     }
-    let (rate, bits, channels) =
-        fmt.ok_or("WAV: no fmt chunk (not a PCM WAV)")?;
-    let (data_offset, data_len) = data.ok_or("WAV: no data chunk")?;
-    if rate == 0 || bits == 0 {
+    if !matches!(w.bits, 8 | 16 | 24 | 32) || w.channels == 0 || w.channels > 8 {
+        return Err(format!(
+            "WAV: unsupported PCM layout ({}-bit, {} ch) — expected 8/16/24/32-bit mono/stereo",
+            w.bits, w.channels
+        ));
+    }
+    if w.sample_rate == 0 {
         return Err("WAV: zero sample rate or bit depth in fmt chunk".into());
     }
-    Ok((rate, bits, channels, data_offset, data_len))
+    Ok(w)
 }
 
 /// Open `path` and probe it: FLAC (STREAMINFO + 36-bit wrap correction),
@@ -862,19 +828,34 @@ fn probe_depth(path: &Path, full: bool) -> ProbeResult {
     r
 }
 
-/// Probe a PCM RIFF/WAVE file: the fmt chunk carries the true rate/bits/
-/// channels and the data chunk gives an exact sample count (no wrap issues,
-/// no scanning). Real-rate RF WAVs (>1 MHz header) are reported with the
+/// Probe a PCM WAV file (RIFF, RF64 or BW64): the fmt chunk carries the true
+/// rate/bits/channels and the data span gives an exact sample count without
+/// scanning — worked out by [`crate::wav`], since a plain WAV header cannot
+/// hold the size of a capture past 4 GiB. Real-rate RF WAVs (>1 MHz header) are reported with the
 /// /1000 convention applied on the real rate so all downstream cut math
 /// matches the FLAC pipeline; SoX reads such inputs pinned to that rate.
 fn probe_wav(path: &Path, r: &mut ProbeResult) {
-    let (rate, bits, ch, data_offset, data_len) = match parse_wav(path) {
+    let w = match parse_wav(path) {
         Ok(v) => v,
         Err(e) => {
             r.error = e;
             return;
         }
     };
+    let (rate, bits, ch, data_offset, data_len) =
+        (w.sample_rate, w.bits, w.channels, w.data_offset, w.data_len);
+    // The header's size was not usable as stored (wrapped past 4 GiB,
+    // unfinalized, truncated): say what was used instead. The length below
+    // is the real one either way.
+    if let Some(note) = &w.size_note {
+        add_warning(r, note);
+    }
+    if bits > 24 {
+        add_warning(
+            r,
+            "32-bit WAV: FLAC output holds at most 24 bits (SoX's FLAC writer), so the conversion drops the low 8 bits of every sample and cannot be bit-perfect — keep the source",
+        );
+    }
     r.ok = true;
     r.header_sample_rate = u64::from(rate);
     r.bits_per_sample = u32::from(bits);
@@ -1851,6 +1832,116 @@ mod tests {
         assert_eq!(r.real_rate_hz, 28_600_000.0);
         assert_eq!(r.bits_per_sample, 8);
         assert!(r.warnings.contains("/1000"), "got: {}", r.warnings);
+    }
+
+    #[test]
+    fn rf64_and_bw64_wavs_probe_with_their_ds64_length() {
+        // Long captures are saved as RF64 (or BW64): the real size is in the
+        // ds64 chunk and the data chunk stores 0xFFFFFFFF. They used to be
+        // refused as an "unsupported file type".
+        for outer in [b"RF64", b"BW64"] {
+            let mut wav = crate::wav::testwav::rf64_header(outer, 96_000, 24, 2, 6000);
+            wav.extend_from_slice(&[0u8; 6000]);
+            let p = crate::wav::testwav::temp_path(&format!(
+                "fc_probe_{}",
+                String::from_utf8_lossy(outer)
+            ));
+            std::fs::write(&p, &wav).unwrap();
+            let r = probe(&p);
+            let _ = std::fs::remove_file(&p);
+            assert!(r.ok, "{}", r.error);
+            assert_eq!(r.format, InputFormat::Wav);
+            assert_eq!((r.header_sample_rate, r.bits_per_sample, r.channels), (96_000, 24, 2));
+            assert_eq!(r.total_samples, 1000);
+            assert!(r.total_samples_known);
+            assert!(r.warnings.is_empty(), "got: {}", r.warnings);
+        }
+    }
+
+    #[test]
+    fn float_wav_is_refused_in_an_extensible_header_too() {
+        // WAVE_FORMAT_EXTENSIBLE with the IEEE-float SubFormat used to pass
+        // the probe (only the outer tag was checked) while a plain float
+        // header was refused.
+        let mut v = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+        v.extend_from_slice(&40u32.to_le_bytes());
+        v.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        v.extend_from_slice(&2u16.to_le_bytes());
+        v.extend_from_slice(&48_000u32.to_le_bytes());
+        v.extend_from_slice(&(48_000u32 * 8).to_le_bytes());
+        v.extend_from_slice(&8u16.to_le_bytes());
+        v.extend_from_slice(&32u16.to_le_bytes());
+        v.extend_from_slice(&22u16.to_le_bytes()); // cbSize
+        v.extend_from_slice(&32u16.to_le_bytes()); // valid bits
+        v.extend_from_slice(&3u32.to_le_bytes()); // channel mask
+        v.extend_from_slice(&3u16.to_le_bytes()); // SubFormat: IEEE float
+        v.extend_from_slice(&[0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71]);
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&800u32.to_le_bytes());
+        v.extend_from_slice(&[0u8; 800]);
+        let p = write_temp("fc_test_wav_float_ext.wav", &v);
+        let r = probe(&p);
+        assert!(!r.ok);
+        assert!(r.error.contains("not integer PCM"), "got: {}", r.error);
+    }
+
+    #[test]
+    fn a_32_bit_wav_warns_that_flac_keeps_24_bits() {
+        let p = write_temp("fc_test_wav_32.wav", &make_wav(48_000, 32, 2, 100));
+        let r = probe(&p);
+        assert!(r.ok, "{}", r.error);
+        assert!(r.warnings.contains("24 bits"), "got: {}", r.warnings);
+        let p = write_temp("fc_test_wav_24.wav", &make_wav(48_000, 24, 2, 100));
+        assert!(probe(&p).warnings.is_empty());
+    }
+
+    #[test]
+    fn wave64_probes_as_wav_whatever_the_extension() {
+        for ext in ["w64", "wav", "dat"] {
+            let mut wav = crate::wav::testwav::w64_header(48_000, 16, 2, 4000, 4000 + 24);
+            wav.extend_from_slice(&[0u8; 4000]);
+            let p = crate::wav::testwav::temp_path("fc_probe_w64").with_extension(ext);
+            std::fs::write(&p, &wav).unwrap();
+            let r = probe(&p);
+            let _ = std::fs::remove_file(&p);
+            assert!(r.ok, ".{ext}: {}", r.error);
+            assert_eq!(r.format, InputFormat::Wav, ".{ext}");
+            assert_eq!((r.header_sample_rate, r.bits_per_sample, r.channels), (48_000, 16, 2));
+            assert_eq!(r.total_samples, 1000, ".{ext}");
+            assert!(r.warnings.is_empty(), ".{ext}: {}", r.warnings);
+        }
+    }
+
+    #[test]
+    fn wav_with_an_unfinished_size_probes_to_the_end_of_the_file() {
+        // 0 (never finalized) and 0xFFFFFFFF (piped): the audio is what
+        // follows the header, and the probe says the header was not usable.
+        for size in [0u32, u32::MAX] {
+            let mut wav = crate::wav::testwav::riff_header(48_000, 16, 2, size);
+            wav.extend_from_slice(&[0u8; 4000]);
+            let p = crate::wav::testwav::temp_path(&format!("fc_probe_size_{size:x}"));
+            std::fs::write(&p, &wav).unwrap();
+            let r = probe(&p);
+            let _ = std::fs::remove_file(&p);
+            assert!(r.ok, "{}", r.error);
+            assert_eq!(r.total_samples, 1000, "size {size:#x}");
+            assert!(!r.warnings.is_empty(), "size {size:#x}: no warning");
+        }
+    }
+
+    #[test]
+    fn wav_past_4gib_probes_at_its_real_length_not_the_wrapped_one() {
+        // 2^32 + 4,000,000 data bytes behind a header that says 4,000,000
+        // (how SoX finishes such a file): 1,074,741,824 frames, not 1,000,000.
+        let data_len: u64 = (1u64 << 32) + 4_000_000;
+        let header = crate::wav::testwav::riff_header(48_000, 16, 2, 4_000_000);
+        let p = crate::wav::testwav::temp_path("fc_probe_wrapped");
+        crate::wav::testwav::write_sparse(&p, &header, header.len() as u64 + data_len, &[]);
+        let r = probe(&p);
+        let _ = std::fs::remove_file(&p);
+        assert!(r.ok, "{}", r.error);
+        assert_eq!(r.total_samples, data_len / 4);
+        assert!(r.warnings.contains("wrapped past 4 GiB"), "got: {}", r.warnings);
     }
 
     #[test]
