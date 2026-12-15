@@ -1031,17 +1031,30 @@ jobs:
           # untap it (best-effort) so brew runs clean.
           brew untap aws/tap 2>/dev/null || true
           if [ "${{ matrix.arch }}" = "x86_64" ]; then
-            # Homebrew stopped building Intel bottles (September 2026) and
-            # the Intel runner image stopped shipping qt@6 (image 20261207),
-            # so `brew install qt@6` here builds Qt and its 82 dependencies
-            # from source: an hour, then a failure (a 404 on gnu-getopt's
-            # source, a lock-directory race). Qt for this leg comes from
-            # Qt's own prebuilt binaries in the next step instead.
-            # Nothing already on the image is upgraded either: without
-            # bottles an "upgrade" of cmake is a from-source build too.
-            export HOMEBREW_NO_INSTALL_UPGRADE=1
-            export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
-            brew install cmake ninja pkg-config sox flac libogg
+            # No Homebrew libraries on the Intel leg. Homebrew stopped
+            # building Intel bottles (September 2026) and the Intel runner
+            # image stopped shipping qt@6 (image 20261207), so there
+            # `brew install qt@6 sox flac libogg` compiles its way through
+            # ~90 dependencies: first an hour and a failure (a 404 on
+            # gnu-getopt's source), then, with Qt taken out, still 43
+            # minutes (a 28-minute CMake upgrade and OpenSSL, both only
+            # build dependencies of SoX's). Qt comes from Qt's own prebuilt
+            # binaries and SoX / libogg / libFLAC are built from source by
+            # the two steps below. Only the build tools are needed here,
+            # and the image has them; brew is asked for one only if it is
+            # missing (it prints a "Tier 3 configuration" warning and an
+            # "already installed" error annotation otherwise).
+            MISSING=""
+            for tool in cmake ninja pkg-config; do
+              command -v "$tool" >/dev/null 2>&1 || MISSING="$MISSING $tool"
+            done
+            if [ -n "$MISSING" ]; then
+              # shellcheck disable=SC2086
+              brew install $MISSING
+            fi
+            cmake --version | head -n 1
+            ninja --version
+            pkg-config --version
           else
             brew install cmake ninja qt@6 pkg-config sox flac libogg
             # qt@6 is keg-only; force-link it so cmake finds qmake6 on the
@@ -1052,6 +1065,31 @@ jobs:
               brew link --force qt@6
             fi
           fi
+
+      - name: Cache SoX / libogg / libFLAC built from source (x86_64)
+        if: matrix.arch == 'x86_64'
+        uses: actions/cache@v5
+        with:
+          path: .deps/macos-x86_64
+          key: macos-x86_64-deps-${{ hashFiles('deps/build-sox-static.sh', 'scripts/macos-build-flac.sh') }}
+
+      # Intel only (see "Install build dependencies"). SoX is the same
+      # self-contained build the Linux AppImage bundles (FLAC compiled in,
+      # no library of its own to carry); libogg + libFLAC 1.5 are static,
+      # for the copy-in ld-compress-ng. About two minutes, cached.
+      - name: Build SoX, libogg and libFLAC from source (x86_64)
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -eux
+          DEPS="$PWD/.deps/macos-x86_64"
+          bash deps/build-sox-static.sh "$DEPS/sox"
+          test -x "$DEPS/sox/bin/sox"
+          "$DEPS/sox/bin/sox" --version
+          bash scripts/macos-build-flac.sh "$DEPS/flac"
+          # The build below finds libFLAC / libogg through pkg-config, and
+          # the stage step takes SoX from FC_SOX_BIN.
+          echo "PKG_CONFIG_PATH=$DEPS/flac/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "FC_SOX_BIN=$DEPS/sox/bin/sox" >> "$GITHUB_ENV"
 
       # Intel only (see above). Qt's own macOS binaries are universal; the
       # stage step below keeps just this leg's architecture of them.
@@ -1204,7 +1242,9 @@ jobs:
           # /opt/homebrew: on a Mac without those formulae the bundled sox
           # died in dyld before it could do anything.
           mkdir -p "$APP_ROOT/Frameworks"
-          SOX_BIN="$(brew --prefix sox)/bin/sox"
+          # SoX: the one built from source on the Intel leg, Homebrew's on
+          # the arm64 leg.
+          SOX_BIN="${FC_SOX_BIN:-$(brew --prefix sox)/bin/sox}"
           cp "$SOX_BIN" "$APP_ROOT/MacOS/sox"
           chmod u+w,+x "$APP_ROOT/MacOS/sox"
           LDC_BIN="$BUILD_DIR/gui/ld-compress-ng"
@@ -1219,7 +1259,15 @@ jobs:
           # exe macdeployqt rewrote, run by the version check below. The
           # bundle is signed again in the universal job; this only makes the
           # checks here behave like a real Mac.
-          codesign --force --sign - "$APP_ROOT/MacOS/sox" "$APP_ROOT/MacOS/ld-compress-ng" "$APP_ROOT/Frameworks/"*.dylib
+          # (Frameworks/ holds no .dylib at all on the Intel leg: its SoX and
+          # ld-compress-ng carry their libraries, and Qt's are frameworks.)
+          SIGN_LIST=("$APP_ROOT/MacOS/sox" "$APP_ROOT/MacOS/ld-compress-ng")
+          for lib in "$APP_ROOT/Frameworks/"*.dylib; do
+            if [ -f "$lib" ]; then
+              SIGN_LIST+=("$lib")
+            fi
+          done
+          codesign --force --sign - "${SIGN_LIST[@]}"
           if [ -f "$APP_ROOT/MacOS/FLAC-Chop" ]; then
             codesign --force --sign - "$APP_ROOT/MacOS/FLAC-Chop"
           fi
@@ -1289,7 +1337,8 @@ jobs:
           #
           # The two architectures are built from separate library sets (the
           # arm64 leg from Homebrew bottles; the x86_64 leg from Qt's own
-          # binaries plus Homebrew for SoX/FLAC), and those drift apart: on the v1.2.0 tag run arm64 bundled
+          # binaries, with SoX and FLAC built from source), and those differ
+          # and drift apart: on the v1.2.0 tag run arm64 bundled
           # libcrypto.4 / libssl.4 / libicu*.79 while x86_64 bundled
           # libcrypto.3 / libssl.3 / libicu*.78 (plus libjasper, liblcms2,
           # libmng). Demanding the same file on both sides failed the merge
