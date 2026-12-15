@@ -173,7 +173,17 @@ fn conv_s8_x256(b: &[u8]) -> i32 {
 /// scaling the 16-bit container holds — both bit-perfect at their depth.
 /// Errors on a malformed container; returns [`Source::Unsupported`] when the
 /// format cannot be compared bit-perfectly.
-fn open_source(path: &Path, fmt: InputFormat, out_bits: u16) -> Result<Source, String> {
+///
+/// The stream starts `skip` (interleaved) samples in, reached by SEEKING:
+/// the samples before a cut are no part of the comparison, and reading
+/// through them made verifying a short cut at the end of a 7-hour capture
+/// cost a pass over the whole file.
+fn open_source(path: &Path, fmt: InputFormat, out_bits: u16, skip: u64) -> Result<Source, String> {
+    // A fixed-width source: `skip` samples are `skip * step` bytes.
+    let raw = |step: usize, convert: fn(&[u8]) -> i32| -> Result<Source, String> {
+        let offset = skip.checked_mul(step as u64).ok_or("start out of range")?;
+        Ok(Source::Samples(sample_iter(path, offset, None, step, convert)?))
+    };
     match fmt {
         InputFormat::Lds => {
             let file_size = std::fs::metadata(path)
@@ -184,11 +194,16 @@ fn open_source(path: &Path, fmt: InputFormat, out_bits: u16) -> Result<Source, S
             let (total, _trailing) = crate::lds::total_samples(file_size);
             let mut src = std::fs::File::open(path).map_err(|e| format!("open failed: {e}"))?;
             use std::io::{BufReader, Seek, SeekFrom};
-            src.seek(SeekFrom::Start(0))
+            // Seek to the packing group that holds sample `skip` (4 samples
+            // per 5 bytes); the 0..=3 samples before it in that group are
+            // dropped below.
+            let first_group = skip.min(total) / 4;
+            src.seek(SeekFrom::Start(first_group * 5))
                 .map_err(|e| format!("seek failed: {e}"))?;
             let mut src = BufReader::with_capacity(8 * 1024 * 1024, src);
             let mut group = [0u8; 5];
-            let mut remaining = total;
+            let mut remaining = total - first_group * 4;
+            let lead = usize::try_from(skip - first_group * 4).unwrap_or(usize::MAX);
             let mut pending: std::collections::VecDeque<i32> = std::collections::VecDeque::new();
             Ok(Source::Samples(Box::new(std::iter::from_fn(move || {
                 loop {
@@ -207,7 +222,7 @@ fn open_source(path: &Path, fmt: InputFormat, out_bits: u16) -> Result<Source, S
                         pending.push_back(i32::from(s));
                     }
                 }
-            }))))
+            }).skip(lead))))
         }
         InputFormat::Wav => {
             let facts = wav_facts(path)?;
@@ -241,28 +256,20 @@ fn open_source(path: &Path, fmt: InputFormat, out_bits: u16) -> Result<Source, S
             // that are no part of any cut (the cutter drops them too), and
             // they must not make a whole-file conversion look partial.
             let frame_bytes = u64::from(facts.channels.max(1)) * step as u64;
+            let audio = facts.data_len / frame_bytes * frame_bytes;
+            let skipped = skip.saturating_mul(step as u64).min(audio);
             Ok(Source::Samples(sample_iter(
                 path,
-                facts.data_offset,
-                Some(facts.data_len / frame_bytes * frame_bytes),
+                facts.data_offset + skipped,
+                Some(audio - skipped),
                 step,
                 convert,
             )?))
         }
-        InputFormat::U8 => {
-            let convert = if out_bits >= 16 { conv_u8_x256 } else { conv_u8 };
-            Ok(Source::Samples(sample_iter(path, 0, None, 1, convert)?))
-        }
-        InputFormat::S8 => {
-            let convert = if out_bits >= 16 { conv_s8_x256 } else { conv_s8 };
-            Ok(Source::Samples(sample_iter(path, 0, None, 1, convert)?))
-        }
-        InputFormat::U16 => Ok(Source::Samples(sample_iter(
-            path, 0, None, 2, conv_u16,
-        )?)),
-        InputFormat::S16 => Ok(Source::Samples(sample_iter(
-            path, 0, None, 2, conv_s16,
-        )?)),
+        InputFormat::U8 => raw(1, if out_bits >= 16 { conv_u8_x256 } else { conv_u8 }),
+        InputFormat::S8 => raw(1, if out_bits >= 16 { conv_s8_x256 } else { conv_s8 }),
+        InputFormat::U16 => raw(2, conv_u16),
+        InputFormat::S16 => raw(2, conv_s16),
         // FLAC-family sources: lossless cuts by construction — the caller
         // never asks to verify those (an explicit internal guard).
         InputFormat::Flac | InputFormat::OggFlac => Err(
@@ -285,10 +292,6 @@ pub fn verify_conversion(
     let mut reader = claxon::FlacReader::open(out_path)
         .map_err(|e| format!("output FLAC unreadable: {e}"))?;
     let out_bits = reader.streaminfo().bits_per_sample as u16;
-    let source = match open_source(in_path, fmt, out_bits)? {
-        Source::Samples(it) => it,
-        Source::Unsupported(reason) => return Ok(VerifyOutcome::Unsupported(reason)),
-    };
     // `start`/`length` count inter-channel samples (frames), the unit of the
     // cut itself; both streams yield INTERLEAVED samples. For a stereo WAV
     // the window is therefore twice as many values, starting twice as far in
@@ -299,7 +302,11 @@ pub fn verify_conversion(
     let mut count: u64 = 0;
     let skip = start.checked_mul(channels).ok_or("start out of range")?;
     let take = length.checked_mul(channels).ok_or("length out of range")?;
-    let mut source = source.skip(usize::try_from(skip).map_err(|_| "start out of range")?);
+    // Opened AT the cut (a seek), not read up to it.
+    let mut source = match open_source(in_path, fmt, out_bits, skip)? {
+        Source::Samples(it) => it,
+        Source::Unsupported(reason) => return Ok(VerifyOutcome::Unsupported(reason)),
+    };
     let take = usize::try_from(take).map_err(|_| "length out of range")?;
     let mut left: u64 = 0;
     let mut iter = source.by_ref().take(take);
@@ -460,13 +467,54 @@ mod tests {
         let vals: Vec<i16> = (0..1000).map(|i| ((i * 37) % 2000 - 1000) as i16).collect();
         let pcm: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
         let p = make_wav("fc_verify_wav_src", 16, 1, false, true, false, &pcm);
-        match open_source(&p, InputFormat::Wav, 16).unwrap() {
+        match open_source(&p, InputFormat::Wav, 16, 0).unwrap() {
             Source::Samples(it) => {
                 let got: Vec<i32> = it.map(|s| s.unwrap()).collect();
                 let want: Vec<i32> = vals.iter().map(|&v| i32::from(v)).collect();
                 assert_eq!(got, want);
             }
             Source::Unsupported(why) => panic!("unsupported: {why}"),
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_source_opened_mid_file_starts_on_the_requested_sample() {
+        // WAV: skip counts interleaved samples from the start of the data.
+        let vals: Vec<i16> = (0..1000).map(|i| ((i * 37) % 2000 - 1000) as i16).collect();
+        let pcm: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let p = make_wav("fc_verify_wav_skip", 16, 2, false, true, false, &pcm);
+        for skip in [0u64, 1, 2, 333, 998, 1000, 5000] {
+            match open_source(&p, InputFormat::Wav, 16, skip).unwrap() {
+                Source::Samples(it) => {
+                    let got: Vec<i32> = it.map(|s| s.unwrap()).collect();
+                    let want: Vec<i32> =
+                        vals.iter().skip(skip as usize).map(|&v| i32::from(v)).collect();
+                    assert_eq!(got, want, "skip {skip}");
+                }
+                Source::Unsupported(why) => panic!("unsupported: {why}"),
+            }
+        }
+        let _ = std::fs::remove_file(&p);
+
+        // Packed .lds: four samples per five bytes, so a start that is not
+        // on a group boundary seeks to its group and drops the leading ones.
+        let p = std::env::temp_dir().join(format!("fc_verify_lds_skip-{}.lds", std::process::id()));
+        let bytes: Vec<u8> = (0..250u32).map(|i| (i * 53 % 251) as u8).collect(); // 50 groups
+        std::fs::write(&p, &bytes).unwrap();
+        let all: Vec<i32> = match open_source(&p, InputFormat::Lds, 16, 0).unwrap() {
+            Source::Samples(it) => it.map(|s| s.unwrap()).collect(),
+            Source::Unsupported(why) => panic!("unsupported: {why}"),
+        };
+        assert_eq!(all.len(), 200);
+        for skip in [1u64, 2, 3, 4, 5, 63, 199, 200, 900] {
+            match open_source(&p, InputFormat::Lds, 16, skip).unwrap() {
+                Source::Samples(it) => {
+                    let got: Vec<i32> = it.map(|s| s.unwrap()).collect();
+                    assert_eq!(got, all[(skip as usize).min(200)..], "skip {skip}");
+                }
+                Source::Unsupported(why) => panic!("unsupported: {why}"),
+            }
         }
         let _ = std::fs::remove_file(&p);
     }
@@ -481,7 +529,7 @@ mod tests {
         let vals: Vec<i32> = (0..n as i32).map(|i| (i * 7919) % 8_000_000 - 4_000_000).collect();
         let pcm: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()[..3].to_vec()).collect();
         let p = make_wav("fc_verify_wav_24_long", 24, 2, true, false, false, &pcm);
-        match open_source(&p, InputFormat::Wav, 24).unwrap() {
+        match open_source(&p, InputFormat::Wav, 24, 0).unwrap() {
             Source::Samples(it) => {
                 let got: Vec<i32> = it.map(|s| s.unwrap()).collect();
                 assert_eq!(got.len(), vals.len());
@@ -497,7 +545,7 @@ mod tests {
         // 32-bit WAV into SoX's 24-bit FLAC: a known loss, not a mismatch.
         let pcm: Vec<u8> = (0..400i32).flat_map(|i| (i * 1_000_003).to_le_bytes()).collect();
         let p = make_wav("fc_verify_wav_32", 32, 1, true, false, false, &pcm);
-        match open_source(&p, InputFormat::Wav, 24).unwrap() {
+        match open_source(&p, InputFormat::Wav, 24, 0).unwrap() {
             Source::Unsupported(why) => assert!(why.contains("32-bit WAV"), "{why}"),
             Source::Samples(_) => panic!("a 32-bit source was compared against a 24-bit output"),
         }
@@ -507,7 +555,7 @@ mod tests {
         // audio (and must not make a whole-file conversion look partial).
         let pcm: Vec<u8> = (0..401i16).flat_map(|i| i.to_le_bytes()).collect();
         let p = make_wav("fc_verify_wav_midframe", 16, 2, false, false, true, &pcm);
-        match open_source(&p, InputFormat::Wav, 16).unwrap() {
+        match open_source(&p, InputFormat::Wav, 16, 0).unwrap() {
             Source::Samples(it) => assert_eq!(it.count(), 400),
             Source::Unsupported(why) => panic!("unsupported: {why}"),
         }
