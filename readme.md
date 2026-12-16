@@ -30,9 +30,11 @@ Every packaged build reports its release version (window title, `flac-chop --ver
 ## Screenshots
 
 
-<img width="" height="400" alt="image" src="https://github.com/user-attachments/assets/f036767d-4506-423f-b5e0-a333967a7efe" /><img width="" height="400" alt="image" src="https://github.com/user-attachments/assets/fa90a51a-7d8a-4963-bdbc-c1c366731332" />
+<img height="400" alt="Chop tab: one capture, IN and OUT markers set" src="assets/screenshots/chop.png" /><img height="400" alt="Batch Task tab: a queue of captures" src="assets/screenshots/batch-task.png" />
 
-<img width="" height="400" alt="image" src="https://github.com/user-attachments/assets/85d79d86-34fc-48c0-83ac-5782958c6992" /><img width="" height="400" alt="image" src="https://github.com/user-attachments/assets/ad3d1f94-29b9-4555-8932-11ca5c9b9ae1" />
+<img height="400" alt="Sync Edit tab: one time range applied to a tape's file set" src="assets/screenshots/sync-edit.png" /><img height="400" alt="Metadata Editor tab: stream info and Vorbis comments" src="assets/screenshots/metadata-editor.png" />
+
+<sub>v1.2.2 on Linux, default dark theme. The captures shown are synthetic test files.</sub>
 
 
 ## Building 
